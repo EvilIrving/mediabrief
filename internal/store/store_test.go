@@ -24,7 +24,7 @@ func TestSettingsPersistenceAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadSettings on empty store failed: %v", err)
 	}
-	if cfg.Theme != "dark" || cfg.OutputLanguage != "zh" || cfg.SummaryMode != "standard" || cfg.LLMProvider != "openai" || cfg.LLMModel != "gpt-6.1-sol" {
+	if cfg.Theme != "dark" || cfg.OutputLanguage != "zh" || cfg.SummaryMode != "standard" || cfg.LLMProvider != "openai" || cfg.LLMModel != "gpt-6.1-sol" || cfg.SearchProvider != "anysearch" || cfg.SearchBaseURL != "https://api.anysearch.com" {
 		t.Fatalf("unexpected default settings: %+v", cfg)
 	}
 
@@ -35,6 +35,9 @@ func TestSettingsPersistenceAndPermissions(t *testing.T) {
 	cfg.LLMModel = "claude-sonnet-5-5"
 	cfg.OutputLanguage = "en"
 	cfg.CookieBrowser = "chrome"
+	cfg.SearchProvider = "tavily"
+	cfg.SearchBaseURL = "https://api.tavily.com"
+	cfg.SearchAPIKey = "tvly-test-secret-456"
 
 	if err := st.SaveSettings(cfg); err != nil {
 		t.Fatalf("SaveSettings failed: %v", err)
@@ -59,7 +62,10 @@ func TestSettingsPersistenceAndPermissions(t *testing.T) {
 		loaded.LLMProtocol != "anthropic" ||
 		loaded.LLMBaseURL != "https://api.anthropic.com" ||
 		loaded.LLMModel != "claude-sonnet-5-5" ||
-		loaded.CookieBrowser != "chrome" {
+		loaded.CookieBrowser != "chrome" ||
+		loaded.SearchProvider != "tavily" ||
+		loaded.SearchBaseURL != "https://api.tavily.com" ||
+		loaded.SearchAPIKey != "tvly-test-secret-456" {
 		t.Fatalf("settings round-trip mismatch: %+v", loaded)
 	}
 
@@ -75,7 +81,9 @@ func TestSettingsPersistenceAndPermissions(t *testing.T) {
 		partial.Theme != "dark" ||
 		partial.LLMProvider != "anthropic" ||
 		partial.LLMBaseURL != "https://api.anthropic.com" ||
-		partial.LLMModel != "claude-sonnet-5-5" {
+		partial.LLMModel != "claude-sonnet-5-5" ||
+		partial.SearchProvider != "anysearch" ||
+		partial.SearchBaseURL != "https://api.anysearch.com" {
 		t.Fatalf("partial settings default merge failed: %+v", partial)
 	}
 
@@ -225,4 +233,26 @@ func TestSessionCRUDOrderingSearchAndConcurrency(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestSettingsPerProviderProfileIsolation(t *testing.T) {
+	st, err := New(t.TempDir())
+	if err != nil {
+		t.Fatalf("New store: %v", err)
+	}
+	// Legacy flat settings.yaml with only gemini configured must seed only LLMProviders["gemini"].
+	raw := []byte("llm_provider: gemini\nllm_protocol: gemini\nllm_base_url: https://generativelanguage.googleapis.com/v1beta\nllm_api_key: gemini-secret-key\nllm_model: gemini-4-hydrogen\n")
+	if err := os.WriteFile(st.SettingsPath(), raw, 0o600); err != nil {
+		t.Fatalf("write legacy settings: %v", err)
+	}
+	loaded, err := st.LoadSettings()
+	if err != nil {
+		t.Fatalf("LoadSettings: %v", err)
+	}
+	if loaded.LLMProviders["gemini"].APIKey != "gemini-secret-key" {
+		t.Fatalf("expected gemini profile key seeded, got %+v", loaded.LLMProviders)
+	}
+	if loaded.LLMProviders["deepseek"].APIKey != "" || loaded.LLMProviders["openai"].APIKey != "" {
+		t.Fatalf("unconfigured providers must have empty API keys, got %+v", loaded.LLMProviders)
+	}
 }

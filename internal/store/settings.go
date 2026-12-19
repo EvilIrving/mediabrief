@@ -71,4 +71,11 @@ func applySettingsDefaults(cfg *contracts.Settings, d contracts.Settings) {
 	if strings.TrimSpace(cfg.CloudASRModel) == "" {
 		cfg.CloudASRModel = d.CloudASRModel
 	}
+	if strings.TrimSpace(cfg.SearchProvider) == "" {
+		cfg.SearchProvider = d.SearchProvider
+	}
+	if strings.TrimSpace(cfg.SearchBaseURL) == "" && strings.EqualFold(strings.TrimSpace(cfg.SearchProvider), "anysearch") {
+		cfg.SearchBaseURL = d.SearchBaseURL
+	}
+	cfg.SyncActiveProfiles()
 }
