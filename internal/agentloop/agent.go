@@ -12,6 +12,7 @@ import (
 
 	"github.com/EvilIrving/mediabrief/internal/contracts"
 	"github.com/EvilIrving/mediabrief/internal/llm"
+	"github.com/EvilIrving/mediabrief/internal/search"
 )
 
 const defaultMaxTurns = 10
@@ -19,27 +20,33 @@ const defaultMaxTurns = 10
 // Callbacks receives live streaming updates from the Exploration Agent so the UI
 // updates incrementally without polling.
 type Callbacks struct {
-	OnTextDelta       func(delta string)
-	OnToolUpdate      func(event contracts.ToolEvent)
-	OnActionRequest   func(req contracts.ActionRequest)
-	OnStatusChange    func(status contracts.SessionStatus, note string)
-	OnTranscriptReady func(bundle *contracts.TranscriptBundle)
+	OnTextDelta         func(delta string)
+	OnToolUpdate        func(event contracts.ToolEvent)
+	OnActionRequest     func(req contracts.ActionRequest)
+	OnStatusChange      func(status contracts.SessionStatus, note string)
+	OnTranscriptReady   func(bundle *contracts.TranscriptBundle)
+	OnTranscriptUpdated func(bundle *contracts.TranscriptBundle)
 }
 
 // AgentConfig configures one Exploration Agent instance.
 type AgentConfig struct {
-	MaxTurns      int
-	CookieBrowser string
-	CookieFile    string
-	ASREngine     string
-	OutputLang    string
-	LLMConfigured bool
+	MaxTurns        int
+	CookieBrowser   string
+	CookieFile      string
+	ASREngine       string
+	OutputLang      string
+	Model           string
+	ReasoningEffort string
+	LLMConfigured   bool
+	Search          search.Client
+	DisableSearch   bool
 }
 
 // RunResult summarizes the outcome of one Agent turn or resume cycle.
 type RunResult struct {
 	AssistantMessage contracts.ChatMessage
 	Bundle           *contracts.TranscriptBundle
+	BundleModified   bool
 	PendingAction    *contracts.ActionRequest
 	Status           contracts.SessionStatus
 	StageNote        string
@@ -54,6 +61,7 @@ type pausedSessionState struct {
 	action            contracts.ActionRequest
 	failCounts        map[string]int
 	bundle            *contracts.TranscriptBundle
+	bundleModified    bool
 	handoffEmitted    bool
 	lastMeta          contracts.MediaMeta
 	cookieBrowser     string
@@ -78,6 +86,9 @@ func NewAgent(client llm.Client, tools MediaToolset, cfg AgentConfig) *Agent {
 	if strings.TrimSpace(cfg.OutputLang) == "" {
 		cfg.OutputLang = "zh"
 	}
+	if cfg.Search == nil && !cfg.DisableSearch {
+		cfg.Search = search.NewClient(search.Config{Provider: "anysearch"})
+	}
 	return &Agent{
 		llm:    client,
 		tools:  tools,
@@ -86,14 +97,117 @@ func NewAgent(client llm.Client, tools MediaToolset, cfg AgentConfig) *Agent {
 	}
 }
 
+func (a *Agent) activeModelSpec() (contracts.LLMModelInfo, bool) {
+	if a == nil || a.llm == nil {
+		return contracts.LLMModelInfo{}, false
+	}
+	resolver, ok := a.llm.(llm.ModelResolver)
+	if !ok {
+		return contracts.LLMModelInfo{}, false
+	}
+	return resolver.ResolveModel(a.cfg.Model)
+}
+
+func agentTurnMaxTokens(spec contracts.LLMModelInfo, ok bool) int {
+	if ok && spec.MaxOutputTokens > 0 {
+		return min(16384, spec.MaxOutputTokens)
+	}
+	return 0
+}
+
 // RunSmartOrAgent runs the full LLM exploration loop when an LLM is configured,
-// or falls back to a deterministic local fast-path (subtitles, local text files,
-// or local ASR) when no LLM API key has been configured yet.
+// routes non-tool models cleanly without tool schemas, or falls back to a
+// deterministic local fast-path when no LLM API key has been configured yet.
 func (a *Agent) RunSmartOrAgent(ctx context.Context, sess *contracts.Session, userInput string, cb Callbacks) (*RunResult, error) {
 	if a.llm != nil && a.cfg.LLMConfigured {
+		if spec, ok := a.activeModelSpec(); ok && !spec.ToolCall {
+			trimmed := strings.TrimSpace(userInput)
+			if extractFirstURL(trimmed) != "" || isTextFilePath(trimmed) || isMediaFilePath(trimmed) {
+				return a.runDeterministicFastPath(ctx, sess, userInput, cb)
+			}
+			return a.runToolFreeTurn(ctx, sess, userInput, spec, cb)
+		}
 		return a.RunTurn(ctx, sess, userInput, cb)
 	}
 	return a.runDeterministicFastPath(ctx, sess, userInput, cb)
+}
+
+func (a *Agent) runToolFreeTurn(
+	ctx context.Context,
+	sess *contracts.Session,
+	userInput string,
+	spec contracts.LLMModelInfo,
+	cb Callbacks,
+) (*RunResult, error) {
+	if sess == nil {
+		return nil, fmt.Errorf("session is nil")
+	}
+	if a.llm == nil {
+		return nil, fmt.Errorf("LLM client is not configured")
+	}
+
+	userInput = strings.TrimSpace(userInput)
+	now := time.Now().UTC()
+	if userInput != "" {
+		sess.Messages = append(sess.Messages, contracts.ChatMessage{
+			ID:        fmt.Sprintf("msg_%d", now.UnixNano()),
+			Role:      contracts.RoleUser,
+			Content:   userInput,
+			CreatedAt: now,
+		})
+	}
+
+	setStatus := func(st contracts.SessionStatus, note string) {
+		sess.Status = st
+		sess.StageNote = note
+		sess.UpdatedAt = time.Now().UTC()
+		if cb.OnStatusChange != nil {
+			cb.OnStatusChange(st, note)
+		}
+	}
+	setStatus(contracts.StatusExploring, "Generating response...")
+
+	var textBuf strings.Builder
+	resp, err := a.llm.StreamChat(ctx, llm.ChatRequest{
+		Model:           a.cfg.Model,
+		Messages:        a.buildMessagesFromSession(sess),
+		Tools:           nil,
+		MaxTokens:       agentTurnMaxTokens(spec, true),
+		ReasoningEffort: a.cfg.ReasoningEffort,
+	}, func(delta string) {
+		textBuf.WriteString(delta)
+		if cb.OnTextDelta != nil {
+			cb.OnTextDelta(delta)
+		}
+	})
+	if err != nil {
+		setStatus(contracts.StatusFailed, err.Error())
+		return nil, err
+	}
+
+	content := strings.TrimSpace(textBuf.String())
+	if content == "" {
+		content = strings.TrimSpace(resp.Content)
+	}
+
+	finalStatus := contracts.StatusIdle
+	finalNote := "Completed"
+	if sess.Summary != nil {
+		finalStatus = contracts.StatusReady
+	} else if sess.Bundle != nil {
+		finalStatus = contracts.StatusSummarizing
+		finalNote = "Transcript ready"
+	}
+	setStatus(finalStatus, finalNote)
+	msg := finalizeAssistantMessage(sess, content, nil, nil)
+	return &RunResult{
+		AssistantMessage: msg,
+		Bundle:           sess.Bundle,
+		Status:           finalStatus,
+		StageNote:        finalNote,
+		TurnsUsed:        1,
+		StoppedReason:    "completed",
+	}, nil
 }
 
 // RunTurn processes a new user message in the given session using the LLM tool loop.
@@ -240,11 +354,13 @@ func (a *Agent) runLoop(ctx context.Context, sess *contracts.Session, state *pau
 	setStatus(contracts.StatusExploring, "Exploring media source...")
 
 	var (
-		allTools  []contracts.ToolEvent
-		textBuf   strings.Builder
-		turnsUsed int
-		toolSpecs = BuiltInToolSpecs()
-		maxTurns  = a.cfg.MaxTurns
+		allTools          []contracts.ToolEvent
+		textBuf           strings.Builder
+		turnsUsed         int
+		toolSpecs         = ToolSpecsForAgent(a.cfg.Search)
+		maxTurns          = a.cfg.MaxTurns
+		spec, hasSpec     = a.activeModelSpec()
+		turnMaxTokens     = agentTurnMaxTokens(spec, hasSpec)
 	)
 
 	emitTranscriptIfNeeded := func(b *contracts.TranscriptBundle) {
@@ -281,8 +397,11 @@ func (a *Agent) runLoop(ctx context.Context, sess *contracts.Session, state *pau
 		turnsUsed++
 
 		resp, err := a.llm.StreamChat(ctx, llm.ChatRequest{
-			Messages: state.messages,
-			Tools:    toolSpecs,
+			Model:           a.cfg.Model,
+			Messages:        state.messages,
+			Tools:           toolSpecs,
+			MaxTokens:       turnMaxTokens,
+			ReasoningEffort: a.cfg.ReasoningEffort,
 		}, func(delta string) {
 			textBuf.WriteString(delta)
 			if cb.OnTextDelta != nil {
@@ -305,7 +424,10 @@ func (a *Agent) runLoop(ctx context.Context, sess *contracts.Session, state *pau
 		if len(resp.ToolCalls) == 0 {
 			finalStatus := contracts.StatusIdle
 			finalNote := "Completed"
-			if state.bundle != nil {
+			if sess.Summary != nil {
+				finalStatus = contracts.StatusReady
+				finalNote = "Completed"
+			} else if state.bundle != nil {
 				finalStatus = contracts.StatusSummarizing
 				finalNote = "Transcript ready"
 			}
@@ -314,6 +436,7 @@ func (a *Agent) runLoop(ctx context.Context, sess *contracts.Session, state *pau
 			return &RunResult{
 				AssistantMessage: msg,
 				Bundle:           state.bundle,
+				BundleModified:   state.bundleModified,
 				Status:           finalStatus,
 				StageNote:        finalNote,
 				TurnsUsed:        turnsUsed,
@@ -339,6 +462,7 @@ func (a *Agent) runLoop(ctx context.Context, sess *contracts.Session, state *pau
 			outcome, toolErr := executeToolCall(
 				ctx,
 				a.tools,
+				a.cfg.Search,
 				tc,
 				state.cookieBrowser,
 				state.cookieFile,
@@ -391,6 +515,7 @@ func (a *Agent) runLoop(ctx context.Context, sess *contracts.Session, state *pau
 					return &RunResult{
 						AssistantMessage: msg,
 						Bundle:           state.bundle,
+						BundleModified:   state.bundleModified,
 						PendingAction:    &actionReq,
 						Status:           contracts.StatusWaitingUser,
 						StageNote:        actionReq.Title,
@@ -416,8 +541,28 @@ func (a *Agent) runLoop(ctx context.Context, sess *contracts.Session, state *pau
 				cb.OnToolUpdate(ev)
 			}
 
+			if outcome.bundleModified {
+				state.bundleModified = true
+			}
 			if outcome.bundle != nil {
-				emitTranscriptIfNeeded(outcome.bundle)
+				if outcome.bundleEdited {
+					state.bundle = outcome.bundle
+					sess.Bundle = outcome.bundle
+					state.bundleModified = true
+					if cb.OnTranscriptUpdated != nil {
+						cb.OnTranscriptUpdated(state.bundle)
+					} else if !state.handoffEmitted {
+						state.handoffEmitted = true
+						if cb.OnTranscriptReady != nil {
+							cb.OnTranscriptReady(state.bundle)
+						}
+					}
+				} else {
+					if isVerifiedBundle(outcome.bundle) {
+						state.bundleModified = true
+					}
+					emitTranscriptIfNeeded(outcome.bundle)
+				}
 			}
 
 			// If tool requested inline user action, pause cleanly and wait for ResumeAction.
@@ -444,6 +589,7 @@ func (a *Agent) runLoop(ctx context.Context, sess *contracts.Session, state *pau
 				return &RunResult{
 					AssistantMessage: msg,
 					Bundle:           state.bundle,
+					BundleModified:   state.bundleModified,
 					PendingAction:    &act,
 					Status:           contracts.StatusWaitingUser,
 					StageNote:        act.Title,
@@ -475,6 +621,7 @@ func (a *Agent) runLoop(ctx context.Context, sess *contracts.Session, state *pau
 				return &RunResult{
 					AssistantMessage: msg,
 					Bundle:           state.bundle,
+					BundleModified:   state.bundleModified,
 					Status:           contracts.StatusSummarizing,
 					StageNote:        outcome.stageNote,
 					TurnsUsed:        turnsUsed,
@@ -487,7 +634,9 @@ func (a *Agent) runLoop(ctx context.Context, sess *contracts.Session, state *pau
 	// Bounded max turns reached.
 	note := fmt.Sprintf("Reached maximum exploration turns (%d)", maxTurns)
 	finalStatus := contracts.StatusFailed
-	if state.bundle != nil {
+	if sess.Summary != nil {
+		finalStatus = contracts.StatusReady
+	} else if state.bundle != nil {
 		finalStatus = contracts.StatusSummarizing
 	}
 	setStatus(finalStatus, note)
@@ -499,6 +648,7 @@ func (a *Agent) runLoop(ctx context.Context, sess *contracts.Session, state *pau
 	return &RunResult{
 		AssistantMessage: msg,
 		Bundle:           state.bundle,
+		BundleModified:   state.bundleModified,
 		Status:           finalStatus,
 		StageNote:        note,
 		TurnsUsed:        turnsUsed,
@@ -574,15 +724,23 @@ func (a *Agent) runDeterministicFastPath(ctx context.Context, sess *contracts.Se
 			cb.OnTranscriptReady(b)
 		}
 		note := fmt.Sprintf("Transcript extracted via %s. Configure an LLM API key in Settings to generate AI summaries.", method)
+		finalStatus := contracts.StatusReady
+		stageNote := "Transcript extracted (LLM key needed for summary)"
+		if a.llm != nil && a.cfg.LLMConfigured {
+			note = fmt.Sprintf("Transcript extracted locally via %s.", method)
+			finalStatus = contracts.StatusSummarizing
+			stageNote = "Transcript ready"
+		}
 		if cb.OnTextDelta != nil {
 			cb.OnTextDelta(note)
 		}
-		setStatus(contracts.StatusReady, "Transcript extracted (LLM key needed for summary)")
+		setStatus(finalStatus, stageNote)
 		msg := finalizeAssistantMessage(sess, note, tools, nil)
 		return &RunResult{
 			AssistantMessage: msg,
 			Bundle:           b,
-			Status:           contracts.StatusReady,
+			BundleModified:   true,
+			Status:           finalStatus,
 			StageNote:        sess.StageNote,
 			TurnsUsed:        1,
 			StoppedReason:    "fast_path",
@@ -776,10 +934,14 @@ func (a *Agent) runDeterministicFastPath(ctx context.Context, sess *contracts.Se
 
 func (a *Agent) buildMessagesFromSession(sess *contracts.Session) []llm.Message {
 	outLang := firstNonEmpty(sess.OutputLanguage, a.cfg.OutputLang, "zh")
+	searchProvider := ""
+	if a.cfg.Search != nil {
+		searchProvider = a.cfg.Search.ProviderID()
+	}
 	msgs := []llm.Message{
 		{
 			Role:    "system",
-			Content: ExplorationSystemPrompt(outLang),
+			Content: ExplorationSystemPromptWithContext(outLang, searchProvider, sess.Bundle != nil),
 		},
 	}
 	for _, m := range sess.Messages {

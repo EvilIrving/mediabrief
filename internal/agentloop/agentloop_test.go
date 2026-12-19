@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/EvilIrving/mediabrief/internal/contracts"
 	"github.com/EvilIrving/mediabrief/internal/llm"
+	"github.com/EvilIrving/mediabrief/internal/search"
 )
 
 type fakeToolset struct {
@@ -629,5 +631,463 @@ func TestStreamContextCancellationAndMaxTurns(t *testing.T) {
 	}
 	if res.StoppedReason != "max_turns" || res.TurnsUsed != 3 {
 		t.Fatalf("expected max_turns after 3 turns, got reason=%q turns=%d", res.StoppedReason, res.TurnsUsed)
+	}
+}
+
+func TestAgentSearchAssistedASRCorrectionAndHandoff(t *testing.T) {
+	t.Setenv("ANYSEARCH_API_KEY", "")
+
+	var batchQueriesSeen []string
+	var batchMu sync.Mutex
+	anySearchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/search" || r.Method != http.MethodPost {
+			http.Error(w, "unexpected endpoint", http.StatusNotFound)
+			return
+		}
+		var reqBody struct {
+			Query string `json:"query"`
+			Zone  string `json:"zone"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		batchMu.Lock()
+		batchQueriesSeen = append(batchQueriesSeen, reqBody.Query)
+		batchMu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(reqBody.Query, "恩斯够") || strings.Contains(strings.ToLower(reqBody.Query), "nsgo") {
+			_, _ = w.Write([]byte(`{"code":0,"message":"ok","data":{"results":[{"title":"NSGo - Cross-platform Native Desktop UI for Go","url":"https://nsgo.dev/docs","content":"NSGo v0.7.0 builds native macOS and Windows desktop apps in Go.","site_name":"nsgo.dev"}],"metadata":{"total_results":1,"search_time_ms":8}}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":0,"message":"ok","data":{"results":[{"title":"Andrej Karpathy - Software 3.0 & Agent Loops","url":"https://karpathy.ai/talks","content":"Andrej Karpathy (安德烈·卡帕西) describes LLM tool loops.","site_name":"karpathy.ai"}],"metadata":{"total_results":1,"search_time_ms":9}}}`))
+	}))
+	defer anySearchSrv.Close()
+
+	var llmTurn int32
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var chatReq struct {
+			Messages []struct {
+				Role       string `json:"role"`
+				ToolName   string `json:"name"`
+				ToolCallID string `json:"tool_call_id"`
+				Content    string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&chatReq)
+
+		n := atomic.AddInt32(&llmTurn, 1)
+		switch n {
+		case 1:
+			writeOpenAISSE(w,
+				`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"asr_1","type":"function","function":{"name":"transcribe_local","arguments":"{\"input_path\":\"/tmp/episode.m4a\"}"}}]},"finish_reason":"tool_calls"}]}`,
+			)
+		case 2:
+			lastMsg := chatReq.Messages[len(chatReq.Messages)-1]
+			if !strings.Contains(lastMsg.Content, "read_transcript") {
+				t.Errorf("expected formatBundleToolOutput tip mentioning read_transcript, got %s", lastMsg.Content)
+			}
+			writeOpenAISSE(w,
+				`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"asr_2","type":"function","function":{"name":"read_transcript","arguments":"{\"offset\":0,\"limit\":20}"}}]},"finish_reason":"tool_calls"}]}`,
+			)
+		case 3:
+			lastMsg := chatReq.Messages[len(chatReq.Messages)-1]
+			if !strings.Contains(lastMsg.Content, "[0] [00:00]") || !strings.Contains(lastMsg.Content, "恩斯够") {
+				t.Errorf("expected timestamped ASR segments in read_transcript output, got %s", lastMsg.Content)
+			}
+			writeOpenAISSE(w,
+				`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"asr_3","type":"function","function":{"name":"web_batch_search","arguments":"{\"queries\":[\"恩斯够 Go 桌面框架\",{\"query\":\"卡帕西 Agent 循环\",\"zone\":\"intl\"}],\"max_results\":3}"}}]},"finish_reason":"tool_calls"}]}`,
+			)
+		case 4:
+			lastMsg := chatReq.Messages[len(chatReq.Messages)-1]
+			if !strings.Contains(lastMsg.Content, "NSGo") || !strings.Contains(lastMsg.Content, "Andrej Karpathy") {
+				t.Errorf("expected batch search evidence for NSGo and Andrej Karpathy, got %s", lastMsg.Content)
+			}
+			editArgs := `{"replacements":[{"find":"恩斯够","replace":"NSGo","reason":"Official Go native UI framework spelling"},{"find":"卡帕西","replace":"Andrej Karpathy","reason":"Speaker proper noun verified via karpathy.ai"}],"glossary":[{"term":"恩斯够","canonical":"NSGo","translation":"NSGo 原生桌面框架","reference_url":"https://nsgo.dev/docs"},{"term":"卡帕西","canonical":"Andrej Karpathy","translation":"安德烈·卡帕西","reference_url":"https://karpathy.ai/talks"}],"note":"Fixed ASR homophones via AnySearch"}`
+			escapedArgs, _ := json.Marshal(editArgs)
+			writeOpenAISSE(w,
+				fmt.Sprintf(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"asr_4","type":"function","function":{"name":"apply_transcript_edits","arguments":%s}}]},"finish_reason":"tool_calls"}]}`, string(escapedArgs)),
+			)
+		case 5:
+			writeOpenAISSE(w,
+				`{"choices":[{"delta":{"content":"已通过检索完成专有名词纠偏并转交摘要管线。"}}]}`,
+				`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"asr_5","type":"function","function":{"name":"handoff_transcript","arguments":"{\"title\":\"NSGo 与 Agent 架构访谈\",\"language\":\"zh\"}"}}]},"finish_reason":"tool_calls"}]}`,
+			)
+		default:
+			t.Errorf("unexpected extra turn %d", n)
+			http.Error(w, "unexpected turn", http.StatusInternalServerError)
+		}
+	}))
+	defer llmSrv.Close()
+
+	tools := &fakeToolset{
+		transcribeFn: func(ctx context.Context, inputPath, langHint, engineID string) (*contracts.TranscriptBundle, error) {
+			return &contracts.TranscriptBundle{
+				Meta: contracts.MediaMeta{
+					ID:           "asr_ep1",
+					LocalPath:    inputPath,
+					Platform:     "local",
+					Title:        "episode.m4a",
+					Language:     "zh",
+					SourceMethod: "asr:macos-mlx",
+					CreatedAt:    time.Now().UTC(),
+				},
+				RawText: "今天我们用恩斯够构建跨端桌面应用\n正如卡帕西提到的工具循环设计",
+				Segments: []contracts.Segment{
+					{Start: 0, End: 11, Text: "今天我们用恩斯够构建跨端桌面应用"},
+					{Start: 12, End: 25, Text: "正如卡帕西提到的工具循环设计"},
+				},
+			}, nil
+		},
+	}
+
+	searchClient := search.NewClient(search.Config{
+		Provider:         "anysearch",
+		BaseURL:          anySearchSrv.URL,
+		AnySearchEnvPath: filepath.Join(t.TempDir(), "empty.env"),
+	})
+	llmClient := llm.NewAdapter(llm.Config{
+		Protocol: "openai",
+		BaseURL:  llmSrv.URL + "/v1",
+		APIKey:   "sk-test-asr-search",
+		Model:    "gpt-6.1-sol",
+	})
+	agent := NewAgent(llmClient, tools, AgentConfig{
+		MaxTurns:      10,
+		OutputLang:    "zh",
+		LLMConfigured: true,
+		Search:        searchClient,
+	})
+
+	sess := &contracts.Session{ID: "s-asr-correct", OutputLanguage: "zh"}
+	var updatedCalls int
+	res, err := agent.RunTurn(context.Background(), sess, "/tmp/episode.m4a", Callbacks{
+		OnTranscriptUpdated: func(b *contracts.TranscriptBundle) {
+			updatedCalls++
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunTurn failed: %v", err)
+	}
+	if res.StoppedReason != "handoff" {
+		t.Fatalf("expected StoppedReason=handoff, got %q", res.StoppedReason)
+	}
+	if !res.BundleModified {
+		t.Fatalf("expected res.BundleModified=true")
+	}
+	if updatedCalls != 1 {
+		t.Fatalf("expected OnTranscriptUpdated to fire once, got %d", updatedCalls)
+	}
+	if res.Bundle == nil || len(res.Bundle.Segments) != 2 {
+		t.Fatalf("unexpected bundle segments: %+v", res.Bundle)
+	}
+	if res.Bundle.Segments[0].Text != "今天我们用NSGo构建跨端桌面应用" || res.Bundle.Segments[0].Start != 0 || res.Bundle.Segments[0].End != 11 {
+		t.Fatalf("segment 0 not corrected or timestamps altered: %+v", res.Bundle.Segments[0])
+	}
+	if res.Bundle.Segments[1].Text != "正如Andrej Karpathy提到的工具循环设计" || res.Bundle.Segments[1].Start != 12 || res.Bundle.Segments[1].End != 25 {
+		t.Fatalf("segment 1 not corrected or timestamps altered: %+v", res.Bundle.Segments[1])
+	}
+	if strings.Contains(res.Bundle.RawText, "恩斯够") || strings.Contains(res.Bundle.RawText, "卡帕西") {
+		t.Fatalf("stale ASR homophones remained in RawText: %q", res.Bundle.RawText)
+	}
+	if !strings.Contains(res.Bundle.RawText, "NSGo") || !strings.Contains(res.Bundle.RawText, "Andrej Karpathy") {
+		t.Fatalf("expected rebuilt RawText with corrected terms, got %q", res.Bundle.RawText)
+	}
+	if len(res.Bundle.Glossary) != 2 || res.Bundle.Glossary[1].Translation != "安德烈·卡帕西" {
+		t.Fatalf("unexpected glossary: %+v", res.Bundle.Glossary)
+	}
+	batchMu.Lock()
+	seenCount := len(batchQueriesSeen)
+	batchMu.Unlock()
+	if seenCount != 2 {
+		t.Fatalf("expected 2 parallel AnySearch queries, got %d", seenCount)
+	}
+}
+
+func TestAgentFollowUpTranslationProofreadingWithWebExtract(t *testing.T) {
+	t.Setenv("ANYSEARCH_API_KEY", "")
+
+	anySearchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/sub-domains":
+			_, _ = w.Write([]byte(`{"code":0,"message":"ok","data":{"domains":[{"domain":"code","sub_domains":[{"sub_domain":"code.doc","description":"Search official programming documentation","params":{"lang":{"required":true,"description":"Language name","sort_order":1},"repo":{"required":true,"description":"Optional repo","sort_order":2}}}]}]}}`))
+		case "/v1/search":
+			var reqBody struct {
+				Query  string            `json:"query"`
+				Tag    string            `json:"tag"`
+				Params map[string]string `json:"params"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&reqBody)
+			if reqBody.Tag != "code.doc" || reqBody.Params["lang"] != "go" {
+				t.Errorf("expected vertical tag=code.doc and params[lang]=go, got tag=%q params=%+v", reqBody.Tag, reqBody.Params)
+			}
+			_, _ = w.Write([]byte(`{"code":0,"message":"ok","data":{"results":[{"title":"Go Structured Concurrency & errgroup","url":"https://pkg.go.dev/golang.org/x/sync/errgroup","content":"Package errgroup provides synchronization, error propagation, and Context cancelation (结构化并发与上下文取消)."}],"metadata":{"total_results":1,"search_time_ms":6}}}`))
+		case "/v1/extract":
+			_, _ = w.Write([]byte(`{"code":0,"message":"ok","data":{"url":"https://pkg.go.dev/golang.org/x/sync/errgroup","title":"errgroup package - golang.org/x/sync/errgroup","content":"Package errgroup provides synchronization, error propagation, and Context cancelation for groups of goroutines working on subtasks of a common task. Standard Chinese translation: 错误组（errgroup）与上下文取消传播。"}}`))
+		default:
+			http.Error(w, "not found", http.StatusNotFound)
+		}
+	}))
+	defer anySearchSrv.Close()
+
+	var llmTurn int32
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var chatReq struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&chatReq)
+
+		n := atomic.AddInt32(&llmTurn, 1)
+		switch n {
+		case 1:
+			if len(chatReq.Messages) == 0 || !strings.Contains(chatReq.Messages[0].Content, "transcript already loaded") {
+				t.Errorf("expected follow-up system prompt to note loaded transcript, got %q", chatReq.Messages[0].Content)
+			}
+			writeOpenAISSE(w,
+				`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"pf_1","type":"function","function":{"name":"read_transcript","arguments":"{\"query\":\"errgroup\"}"}}]},"finish_reason":"tool_calls"}]}`,
+			)
+		case 2:
+			writeOpenAISSE(w,
+				`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"pf_2","type":"function","function":{"name":"search_sub_domains","arguments":"{\"domains\":[\"code\"]}"}}]},"finish_reason":"tool_calls"}]}`,
+			)
+		case 3:
+			writeOpenAISSE(w,
+				`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"pf_3","type":"function","function":{"name":"web_search","arguments":"{\"query\":\"golang errgroup context cancelation\",\"tag\":\"code.doc\",\"params\":\"lang=go,repo=\"}"}}]},"finish_reason":"tool_calls"}]}`,
+			)
+		case 4:
+			writeOpenAISSE(w,
+				`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"pf_4","type":"function","function":{"name":"web_extract","arguments":"{\"url\":\"https://pkg.go.dev/golang.org/x/sync/errgroup\"}"}}]},"finish_reason":"tool_calls"}]}`,
+			)
+		case 5:
+			lastMsg := chatReq.Messages[len(chatReq.Messages)-1]
+			if !strings.Contains(lastMsg.Content, "untrusted") || !strings.Contains(lastMsg.Content, "上下文取消传播") {
+				t.Errorf("expected untrusted extract header and extracted terminology, got %s", lastMsg.Content)
+			}
+			editArgs := `{"segment_updates":[{"index":0,"text":"我们使用 Go 的并发协程构建流式管线。"},{"index":1,"text":"通过 errgroup（错误组）实现子任务同步与上下文取消传播。"}],"glossary":[{"term":"errgroup","canonical":"errgroup","translation":"errgroup（错误组）","note":"golang.org/x/sync/errgroup","reference_url":"https://pkg.go.dev/golang.org/x/sync/errgroup"},{"term":"Context cancelation","canonical":"Context cancelation","translation":"上下文取消传播"}],"language":"zh","note":"Proofread and translated technical segments into Chinese"}`
+			escapedArgs, _ := json.Marshal(editArgs)
+			writeOpenAISSE(w,
+				fmt.Sprintf(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"pf_5","type":"function","function":{"name":"apply_transcript_edits","arguments":%s}}]},"finish_reason":"tool_calls"}]}`, string(escapedArgs)),
+			)
+		case 6:
+			writeOpenAISSE(w,
+				`{"choices":[{"delta":{"content":"已完成两段技术字幕的中文翻译校对，并将 errgroup 与上下文取消传播写入术语表。"},"finish_reason":"stop"}]}`,
+			)
+		default:
+			t.Errorf("unexpected extra turn %d", n)
+			http.Error(w, "unexpected turn", http.StatusInternalServerError)
+		}
+	}))
+	defer llmSrv.Close()
+
+	searchClient := search.NewClient(search.Config{
+		Provider:         "anysearch",
+		BaseURL:          anySearchSrv.URL,
+		AnySearchEnvPath: filepath.Join(t.TempDir(), "empty.env"),
+	})
+	llmClient := llm.NewAdapter(llm.Config{
+		Protocol: "openai",
+		BaseURL:  llmSrv.URL + "/v1",
+		APIKey:   "sk-test-proofread",
+		Model:    "gpt-6.1-sol",
+	})
+	agent := NewAgent(llmClient, nil, AgentConfig{
+		MaxTurns:      10,
+		OutputLang:    "zh",
+		LLMConfigured: true,
+		Search:        searchClient,
+	})
+
+	sess := &contracts.Session{
+		ID:             "s-proofread",
+		Title:          "Go Concurrency Deep Dive",
+		Status:         contracts.StatusReady,
+		OutputLanguage: "zh",
+		Bundle: &contracts.TranscriptBundle{
+			Meta: contracts.MediaMeta{
+				ID:           "vid-go-sync",
+				Platform:     "youtube",
+				Title:        "Go Concurrency Deep Dive",
+				Language:     "en",
+				SourceMethod: "subtitles",
+			},
+			RawText: "We build streaming pipelines with Go goroutines.\nUsing errgroup gives us subtask sync and Context cancelation.",
+			Segments: []contracts.Segment{
+				{Start: 5, End: 18, Text: "We build streaming pipelines with Go goroutines."},
+				{Start: 42, End: 58, Text: "Using errgroup gives us subtask sync and Context cancelation."},
+			},
+		},
+		Summary: &contracts.SummaryResult{
+			SessionID:       "s-proofread",
+			OutputLanguage:  "zh",
+			Mode:            "standard",
+			SummaryMarkdown: "## TL;DR\n现有摘要内容。",
+		},
+	}
+
+	var (
+		readyFired   int
+		updatedFired int
+		updatedPtr   *contracts.TranscriptBundle
+	)
+	res, err := agent.RunTurn(context.Background(), sess, "请结合官方文档校对并将逐字稿翻译为准确的中文技术表达", Callbacks{
+		OnTranscriptReady: func(b *contracts.TranscriptBundle) {
+			readyFired++
+		},
+		OnTranscriptUpdated: func(b *contracts.TranscriptBundle) {
+			updatedFired++
+			updatedPtr = b
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunTurn failed: %v", err)
+	}
+	if res.StoppedReason != "completed" {
+		t.Fatalf("expected StoppedReason=completed without handoff, got %q", res.StoppedReason)
+	}
+	if res.Status != contracts.StatusReady || sess.Status != contracts.StatusReady {
+		t.Fatalf("expected StatusReady preserved on follow-up proofreading, got res=%q sess=%q", res.Status, sess.Status)
+	}
+	if !res.BundleModified {
+		t.Fatalf("expected res.BundleModified=true")
+	}
+	if readyFired != 0 {
+		t.Fatalf("expected OnTranscriptReady not to re-fire on follow-up edit, got %d", readyFired)
+	}
+	if updatedFired != 1 || updatedPtr == nil {
+		t.Fatalf("expected OnTranscriptUpdated once, got %d", updatedFired)
+	}
+	if sess.Bundle.Segments[0].Start != 5 || sess.Bundle.Segments[0].End != 18 || !strings.Contains(sess.Bundle.Segments[0].Text, "流式管线") {
+		t.Fatalf("unexpected segment 0 after proofreading: %+v", sess.Bundle.Segments[0])
+	}
+	if sess.Bundle.Segments[1].Start != 42 || sess.Bundle.Segments[1].End != 58 || !strings.Contains(sess.Bundle.Segments[1].Text, "上下文取消传播") {
+		t.Fatalf("unexpected segment 1 after proofreading: %+v", sess.Bundle.Segments[1])
+	}
+	if sess.Bundle.Meta.Language != "zh" || len(sess.Bundle.Glossary) != 2 {
+		t.Fatalf("expected language=zh and 2 glossary entries, got lang=%q glossary=%+v", sess.Bundle.Meta.Language, sess.Bundle.Glossary)
+	}
+}
+
+func TestToolSpecsDisableSearchAndAtomicEditValidation(t *testing.T) {
+	allSpecs := BuiltInToolSpecs()
+	if len(allSpecs) != 16 {
+		t.Fatalf("expected 16 built-in tools, got %d", len(allSpecs))
+	}
+	noSearchSpecs := ToolSpecsForAgent(nil)
+	if len(noSearchSpecs) != 12 {
+		t.Fatalf("expected 12 tools when search client is nil, got %d", len(noSearchSpecs))
+	}
+	for _, sp := range noSearchSpecs {
+		if strings.HasPrefix(sp.Name, "web_") || sp.Name == "search_sub_domains" {
+			t.Fatalf("unexpected search tool %q when search is disabled", sp.Name)
+		}
+	}
+
+	defaultAgent := NewAgent(nil, nil, AgentConfig{})
+	if defaultAgent.cfg.Search == nil || defaultAgent.cfg.Search.ProviderID() != "anysearch" {
+		t.Fatalf("expected AnySearch built into NewAgent by default, got %+v", defaultAgent.cfg.Search)
+	}
+	disabledAgent := NewAgent(nil, nil, AgentConfig{DisableSearch: true})
+	if disabledAgent.cfg.Search != nil {
+		t.Fatalf("expected nil search client when DisableSearch=true")
+	}
+
+	orig := &contracts.TranscriptBundle{
+		Meta:    contracts.MediaMeta{ID: "b1", Title: "Atomic Test"},
+		RawText: "Original line",
+		Segments: []contracts.Segment{
+			{Start: 0, End: 3, Text: "Original line"},
+		},
+	}
+	_, err := executeToolCall(context.Background(), nil, nil, llm.ToolCall{
+		ID:        "bad_idx",
+		Name:      "apply_transcript_edits",
+		Arguments: `{"replacements":[{"find":"Original","replace":"Mutated"}],"segment_updates":[{"index":5,"text":"Out of range"}]}`,
+	}, "", "", "", orig, nil)
+	if err == nil {
+		t.Fatalf("expected out-of-range segment_updates error")
+	}
+	if orig.Segments[0].Text != "Original line" || orig.RawText != "Original line" {
+		t.Fatalf("failed apply_transcript_edits mutated original bundle: %+v", orig)
+	}
+}
+
+type resolverTestLLM struct {
+	models map[string]contracts.LLMModelInfo
+	fn     func(ctx context.Context, req llm.ChatRequest, onDelta func(string)) (llm.ChatResponse, error)
+}
+
+func (r *resolverTestLLM) StreamChat(ctx context.Context, req llm.ChatRequest, onDelta func(string)) (llm.ChatResponse, error) {
+	return r.fn(ctx, req, onDelta)
+}
+
+func (r *resolverTestLLM) ResolveModel(modelID string) (contracts.LLMModelInfo, bool) {
+	m, ok := r.models[strings.ToLower(strings.TrimSpace(modelID))]
+	return m, ok
+}
+
+func TestAgentNonToolModelRoutesWithoutToolSchemas(t *testing.T) {
+	var (
+		llmCalls    atomic.Int32
+		lastReq     llm.ChatRequest
+	)
+	client := &resolverTestLLM{
+		models: map[string]contracts.LLMModelInfo{
+			"chat-only-model": {
+				ID:              "chat-only-model",
+				ToolCall:        false,
+				MaxOutputTokens: 4096,
+			},
+		},
+		fn: func(ctx context.Context, req llm.ChatRequest, onDelta func(string)) (llm.ChatResponse, error) {
+			llmCalls.Add(1)
+			lastReq = req
+			if len(req.Tools) > 0 {
+				t.Errorf("expected non-tool model to omit tool schemas, got %d tools", len(req.Tools))
+			}
+			reply := "Non-tool model answered directly without tool schemas."
+			if onDelta != nil {
+				onDelta(reply)
+			}
+			return llm.ChatResponse{Content: reply, FinishReason: "stop"}, nil
+		},
+	}
+
+	tools := &fakeToolset{}
+	agent := NewAgent(client, tools, AgentConfig{
+		Model:           "chat-only-model",
+		ReasoningEffort: "low",
+		OutputLang:      "en",
+		LLMConfigured:   true,
+	})
+
+	// 1. Plain question routes to a single tool-free chat turn without sending tool schemas.
+	chatSess := &contracts.Session{ID: "s-notool-chat", OutputLanguage: "en"}
+	resChat, err := agent.RunSmartOrAgent(context.Background(), chatSess, "What are the main ideas in this talk?", Callbacks{})
+	if err != nil {
+		t.Fatalf("RunSmartOrAgent non-tool chat failed: %v", err)
+	}
+	if resChat.StoppedReason != "completed" || resChat.TurnsUsed != 1 || llmCalls.Load() != 1 {
+		t.Fatalf("unexpected non-tool chat result: %+v calls=%d", resChat, llmCalls.Load())
+	}
+	if len(lastReq.Tools) != 0 || lastReq.MaxTokens != 4096 {
+		t.Fatalf("expected Tools=nil and MaxTokens=4096, got tools=%d maxTokens=%d", len(lastReq.Tools), lastReq.MaxTokens)
+	}
+	if !strings.Contains(resChat.AssistantMessage.Content, "without tool schemas") {
+		t.Fatalf("unexpected reply: %q", resChat.AssistantMessage.Content)
+	}
+
+	// 2. Media URL routes to deterministic local fast-path without failing on tool schemas.
+	urlSess := &contracts.Session{ID: "s-notool-url", OutputLanguage: "en"}
+	resURL, err := agent.RunSmartOrAgent(context.Background(), urlSess, "https://youtube.com/watch?v=notool1", Callbacks{})
+	if err != nil {
+		t.Fatalf("RunSmartOrAgent non-tool URL failed: %v", err)
+	}
+	if resURL.StoppedReason != "fast_path" || resURL.Bundle == nil || llmCalls.Load() != 1 {
+		t.Fatalf("expected deterministic fast_path extraction without extra LLM tool calls, got res=%+v llmCalls=%d", resURL, llmCalls.Load())
 	}
 }
