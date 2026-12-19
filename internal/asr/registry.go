@@ -10,8 +10,6 @@ import (
 	"github.com/EvilIrving/mediabrief/internal/media"
 )
 
-// RegistryConfig wires platform, tool/model directories, cloud settings, and
-// optional test hooks into a Registry.
 type RegistryConfig struct {
 	GOOS           string
 	GOARCH         string
@@ -26,9 +24,6 @@ type RegistryConfig struct {
 	RunFn          CommandRunner
 }
 
-// Registry discovers platform-appropriate speech-to-text backends and resolves
-// `"auto"` to the highest-quality available local (or cloud) engine for the
-// active OS and CPU/GPU architecture.
 type Registry struct {
 	goos    string
 	goarch  string
@@ -36,8 +31,6 @@ type Registry struct {
 	engines map[string]Transcriber
 }
 
-// NewRegistry creates a platform-aware ASR Registry containing every relevant
-// engine for cfg.GOOS/cfg.GOARCH (defaulting to runtime.GOOS/runtime.GOARCH).
 func NewRegistry(cfg RegistryConfig) *Registry {
 	goos := cfg.GOOS
 	if goos == "" {
@@ -120,7 +113,6 @@ func NewRegistry(cfg RegistryConfig) *Registry {
 	return r
 }
 
-// NewRegistryFromSettings builds a Registry directly from contracts.Settings.
 func NewRegistryFromSettings(s contracts.Settings, toolsDir, modelsDir string) *Registry {
 	return NewRegistry(RegistryConfig{
 		ToolsDir:    toolsDir,
@@ -131,7 +123,6 @@ func NewRegistryFromSettings(s contracts.Settings, toolsDir, modelsDir string) *
 	})
 }
 
-// Register adds or replaces an engine in the registry while preserving priority order.
 func (r *Registry) Register(t Transcriber) {
 	if t == nil {
 		return
@@ -146,14 +137,11 @@ func (r *Registry) Register(t Transcriber) {
 	r.engines[id] = t
 }
 
-// Get looks up a Transcriber by its canonical engine ID.
 func (r *Registry) Get(id string) (Transcriber, bool) {
 	t, ok := r.engines[id]
 	return t, ok
 }
 
-// List returns metadata for every engine relevant to the current platform,
-// marking the highest-priority platform-best engine with Recommended = true.
 func (r *Registry) List(ctx context.Context) []contracts.ASREngineInfo {
 	if ctx == nil {
 		ctx = context.Background()
@@ -173,8 +161,6 @@ func (r *Registry) List(ctx context.Context) []contracts.ASREngineInfo {
 	return infos
 }
 
-// Resolve picks the requested engine by ID, or when requestedID is "" or "auto",
-// selects the highest-quality available engine on the active OS/architecture.
 func (r *Registry) Resolve(ctx context.Context, requestedID string) (Transcriber, contracts.ASREngineInfo, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -200,13 +186,15 @@ func (r *Registry) Resolve(ctx context.Context, requestedID string) (Transcriber
 		return t, matched, nil
 	}
 
-	// Pass 1: highest-priority engine that is BOTH available and locally installed.
+	if idx := r.preferredInstalledLocalIndex(infos); idx >= 0 {
+		info := infos[idx]
+		return r.engines[info.ID], info, nil
+	}
 	for _, info := range infos {
 		if info.Available && info.Installed {
 			return r.engines[info.ID], info, nil
 		}
 	}
-	// Pass 2: highest-priority engine that is available on demand (e.g., uvx MLX or configured Cloud API).
 	for _, info := range infos {
 		if info.Available {
 			return r.engines[info.ID], info, nil
@@ -216,21 +204,31 @@ func (r *Registry) Resolve(ctx context.Context, requestedID string) (Transcriber
 	return nil, contracts.ASREngineInfo{}, fmt.Errorf("no ASR engine is currently available on %s/%s (install a local backend or configure Cloud ASR)", r.goos, r.goarch)
 }
 
-func (r *Registry) chooseRecommendedIndex(infos []contracts.ASREngineInfo) int {
-	// 1. If a local engine is already available & installed, recommend the top-priority one.
+func (r *Registry) preferredInstalledLocalIndex(infos []contracts.ASREngineInfo) int {
 	for i, info := range infos {
-		if info.ID != EngineCloudOpenAI && info.Available && info.Installed {
-			return i
+		if info.ID == EngineCloudOpenAI || !info.Available || !info.Installed {
+			continue
 		}
+		if info.ID == EngineMacOSMLX {
+			if mlx, ok := r.engines[EngineMacOSMLX].(*MacOSMLXBackend); ok && !mlx.HasDirectRunner() {
+				continue
+			}
+		}
+		return i
 	}
-	// 2. Otherwise recommend the platform's best zero-Python / native default.
+	return -1
+}
+
+func (r *Registry) chooseRecommendedIndex(infos []contracts.ASREngineInfo) int {
+	if idx := r.preferredInstalledLocalIndex(infos); idx >= 0 {
+		return idx
+	}
 	switch r.goos {
 	case "darwin":
 		if idx := indexOfEngine(infos, EngineMacOSWhisperCoreML); idx >= 0 {
 			return idx
 		}
 	case "windows":
-		// If an NVIDIA GPU is detected, recommend CUDA; otherwise recommend Vulkan (zero-Python default).
 		if idx := indexOfEngine(infos, EngineWindowsWhisperCUDA); idx >= 0 && infos[idx].Available {
 			return idx
 		}
@@ -238,7 +236,6 @@ func (r *Registry) chooseRecommendedIndex(infos []contracts.ASREngineInfo) int {
 			return idx
 		}
 	}
-	// 3. Fallback to first available engine (e.g., Cloud API).
 	for i, info := range infos {
 		if info.Available {
 			return i

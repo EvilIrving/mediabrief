@@ -7,8 +7,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/EvilIrving/mediabrief/internal/media"
+	"github.com/EvilIrving/mediabrief/internal/runtimekit"
 )
 
 func TestParseWhisperCLIJSON(t *testing.T) {
@@ -107,7 +109,6 @@ func TestMacOSMLXBackend_TranscribeJSONAndSRT(t *testing.T) {
 	wavPath := filepath.Join(t.TempDir(), "audio.wav")
 	touchFile(t, wavPath)
 
-	// 1. mlx_whisper JSON output file
 	b1 := &MacOSMLXBackend{
 		GOOS:   "darwin",
 		GOARCH: "arm64",
@@ -139,7 +140,6 @@ func TestMacOSMLXBackend_TranscribeJSONAndSRT(t *testing.T) {
 		t.Errorf("unexpected MLX result: %+v", res1)
 	}
 
-	// 2. SRT & plain text parser sanity
 	_, srtSegs, err := ParseMLXOutputBytes([]byte("1\n00:00:00,000 --> 00:00:01,500\nHello SRT\n"))
 	if err != nil || len(srtSegs) != 1 || srtSegs[0].Text != "Hello SRT" {
 		t.Errorf("ParseMLXOutputBytes SRT failed: segs=%+v err=%v", srtSegs, err)
@@ -152,7 +152,7 @@ func TestWindowsWhisperVulkanBackend_AutoAVX2Fallback(t *testing.T) {
 	wavPath := filepath.Join(t.TempDir(), "win.wav")
 	touchFile(t, wavPath)
 	touchFile(t, filepath.Join(toolsDir, "whisper-vulkan", "whisper-cli.exe"))
-	touchFile(t, filepath.Join(modelsDir, "ggml-small-q5_0.bin"))
+	touchFile(t, filepath.Join(modelsDir, "ggml-small-q5_1.bin"))
 
 	attempts := 0
 	sawNoGPUFlag := false
@@ -243,7 +243,6 @@ func TestWindowsONNXDirectMLBackend_TranscribeAndFallback(t *testing.T) {
 func TestMacOSMLXBackend_Info_UVXAndLocalBin(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. uvx on Apple Silicon is directly executable on demand -> Available=true, Installed=true.
 	uvxBackend := &MacOSMLXBackend{
 		GOOS:     "darwin",
 		GOARCH:   "arm64",
@@ -260,7 +259,6 @@ func TestMacOSMLXBackend_Info_UVXAndLocalBin(t *testing.T) {
 		t.Fatalf("expected uvx on darwin/arm64 to report Available=true and Installed=true, got %+v", uvxInfo)
 	}
 
-	// 2. Direct binary installed under ~/.local/bin is discovered when LookPathFn is nil.
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
 	t.Setenv("USERPROFILE", fakeHome)
@@ -335,5 +333,170 @@ func TestLocalBackends_Info_NoStaleMediaBriefPath(t *testing.T) {
 	}
 	if detail := onnxMissing.Info(ctx).Detail; strings.Contains(detail, "~/.mediabrief") {
 		t.Errorf("WindowsONNXDirectMLBackend.Info().Detail leaked stale path: %q", detail)
+	}
+}
+
+func TestCrispASR_SenseVoiceAndVADAndLoopDedupe(t *testing.T) {
+	toolsDir := t.TempDir()
+	modelsDir := t.TempDir()
+	wavPath := filepath.Join(t.TempDir(), "podcast.wav")
+	touchFile(t, wavPath)
+	touchFile(t, filepath.Join(toolsDir, "crispasr", "crispasr"))
+	touchFile(t, filepath.Join(modelsDir, "sensevoice-small-q8_0.gguf"))
+	touchFile(t, filepath.Join(modelsDir, "ggml-silero-v5.1.2.bin"))
+
+	var gotArgs []string
+	backend := &MacOSWhisperCoreMLBackend{
+		GOOS:       "darwin",
+		GOARCH:     "arm64",
+		ToolsDir:   toolsDir,
+		Models:     NewModelManager(modelsDir),
+		LookPathFn: noPath,
+		RunFn: func(_ context.Context, _ string, args []string, _ media.ExecOptions) (media.ExecResult, error) {
+			gotArgs = append([]string(nil), args...)
+			var outPrefix string
+			for i := 0; i < len(args)-1; i++ {
+				if args[i] == "-of" {
+					outPrefix = args[i+1]
+				}
+			}
+			crispJSON := `{
+				"crispasr": {"backend": "sensevoice", "language": "auto"},
+				"transcription": [
+					{"offsets": {"from": 5570, "to": 11330}, "text": "<|zh|>你好，我想要了解一下我的银行账户余额有多少。", "language": "zh"},
+					{"offsets": {"from": 28710, "to": 34940}, "text": "What's your major and your hobbies?", "language": "en"},
+					{"offsets": {"from": 68700, "to": 70700}, "text": "这些人"},
+					{"offsets": {"from": 70700, "to": 71700}, "text": "这些人"},
+					{"offsets": {"from": 71700, "to": 72700}, "text": "这些人"},
+					{"offsets": {"from": 72700, "to": 73700}, "text": "这些人"}
+				]
+			}`
+			if err := os.WriteFile(outPrefix+".json", []byte(crispJSON), 0o644); err != nil {
+				return media.ExecResult{}, err
+			}
+			return media.ExecResult{}, nil
+		},
+	}
+
+	info := backend.Info(context.Background())
+	if !info.Available || !info.Installed || info.DefaultModel != ModelSenseVoiceSmallQ8 {
+		t.Fatalf("expected CrispASR default model %q, got %+v", ModelSenseVoiceSmallQ8, info)
+	}
+
+	res, err := backend.Transcribe(context.Background(), wavPath, TranscribeOptions{}, nil)
+	if err != nil {
+		t.Fatalf("CrispASR Transcribe error: %v", err)
+	}
+	joined := strings.Join(gotArgs, " ")
+	for _, want := range []string{"--backend sensevoice", "--vad", "-vm", "ggml-silero-v5.1.2.bin", "-ck 8", "-vmsd 12", "-sp"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expected CrispASR flag %q in %q", want, joined)
+		}
+	}
+	if res.Model != ModelSenseVoiceSmallQ8 || res.Language != "zh" {
+		t.Errorf("unexpected CrispASR result metadata: %+v", res)
+	}
+	if len(res.Segments) != 4 {
+		t.Fatalf("expected 4 segments after runaway loop deduplication, got %d: %+v", len(res.Segments), res.Segments)
+	}
+	if strings.Contains(res.Segments[0].Text, "<|zh|>") {
+		t.Errorf("control tag was not stripped: %q", res.Segments[0].Text)
+	}
+
+	touchFile(t, filepath.Join(modelsDir, "x-asr-zh-en-q8_0.gguf"))
+	touchFile(t, filepath.Join(modelsDir, "ggml-silero-v6.3.0.bin"))
+	var gotXEnv []string
+	backend.RunFn = func(_ context.Context, _ string, args []string, opts media.ExecOptions) (media.ExecResult, error) {
+		gotArgs = append([]string(nil), args...)
+		gotXEnv = append([]string(nil), opts.Env...)
+		var outPrefix string
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == "-of" {
+				outPrefix = args[i+1]
+			}
+		}
+		_ = os.WriteFile(outPrefix+".json", []byte(`{"crispasr":{"backend":"xasr"},"transcription":[{"offsets":{"from":0,"to":2000},"text":"那我专业是那个 ISM"}]}`), 0o644)
+		return media.ExecResult{}, nil
+	}
+	resX, err := backend.Transcribe(context.Background(), wavPath, TranscribeOptions{Model: ModelXASRZhenQ8}, nil)
+	if err != nil {
+		t.Fatalf("CrispASR X-ASR Transcribe error: %v", err)
+	}
+	joinedX := strings.Join(gotArgs, " ")
+	if !strings.Contains(joinedX, "--backend xasr") || !strings.Contains(joinedX, "ggml-silero-v6.3.0.bin") {
+		t.Errorf("expected --backend xasr and silero v6.3.0 in %q", joinedX)
+	}
+	if !strings.Contains(strings.Join(gotXEnv, "\n"), "CRISPASR_XASR_CHUNK_MS=1920") {
+		t.Errorf("expected CRISPASR_XASR_CHUNK_MS=1920 in env, got %v", gotXEnv)
+	}
+	if resX.Model != ModelXASRZhenQ8 || !strings.Contains(resX.RawText, "ISM") {
+		t.Errorf("unexpected X-ASR result: %+v", resX)
+	}
+}
+
+func TestLiveCrispASR(t *testing.T) {
+	wavPath := strings.TrimSpace(os.Getenv("MEDIABRIEF_LIVE_ASR_WAV"))
+	if wavPath == "" {
+		t.Skip("MEDIABRIEF_LIVE_ASR_WAV not set")
+	}
+	dirs, err := runtimekit.ResolveDirs(runtimekit.DefaultAppName)
+	if err != nil {
+		t.Fatalf("ResolveDirs: %v", err)
+	}
+	if err := dirs.EnsureAll(); err != nil {
+		t.Fatalf("EnsureAll: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	tk := media.NewToolkit(dirs.ToolsDir)
+	if _, err := tk.Ensure(ctx, media.ToolCrispASR, nil); err != nil {
+		t.Fatalf("Toolkit.Ensure(ToolCrispASR): %v", err)
+	}
+	binStatus := tk.Status(ctx, media.ToolCrispASR)
+	if binStatus.Version == "" || strings.Contains(binStatus.Version, "build info") {
+		t.Fatalf("unexpected crispasr version %q", binStatus.Version)
+	}
+	t.Logf("crispasr %s installed at %s", binStatus.Version, binStatus.Path)
+
+	mm := NewModelManager(dirs.ModelsDir)
+	vadPath, err := mm.EnsureVAD(ctx, MirrorModelScope, nil)
+	if err != nil {
+		t.Fatalf("ModelManager.EnsureVAD: %v", err)
+	}
+	t.Logf("silero vad installed at %s", vadPath)
+
+	modelPath, err := mm.Ensure(ctx, DefaultPrimaryModel, MirrorModelScope, nil)
+	if err != nil {
+		t.Fatalf("ModelManager.Ensure(%s): %v", DefaultPrimaryModel, err)
+	}
+	t.Logf("primary model installed at %s", modelPath)
+
+	reg := NewRegistry(RegistryConfig{
+		ToolsDir:     dirs.ToolsDir,
+		ModelsDir:    dirs.ModelsDir,
+		ModelManager: mm,
+	})
+	tr, info, err := reg.Resolve(ctx, "auto")
+	if err != nil {
+		t.Fatalf("Registry.Resolve(auto): %v", err)
+	}
+	if info.ID != EngineMacOSWhisperCoreML || !info.Installed || !info.Available {
+		t.Fatalf("unexpected resolved engine: %+v", info)
+	}
+
+	started := time.Now()
+	res, err := tr.Transcribe(ctx, wavPath, TranscribeOptions{Model: DefaultPrimaryModel}, nil)
+	elapsed := time.Since(started)
+	if err != nil {
+		t.Fatalf("Transcribe failed: %v", err)
+	}
+	t.Logf("transcribed in %s (engine=%s model=%s lang=%s segments=%d): %s", elapsed.Round(time.Millisecond), res.EngineID, res.Model, res.Language, len(res.Segments), res.RawText)
+	if len(res.Segments) == 0 || strings.TrimSpace(res.RawText) == "" {
+		t.Fatalf("expected non-empty transcription, got %+v", res)
+	}
+	if !strings.Contains(strings.ToLower(res.RawText), "mediabrief") && !strings.Contains(res.RawText, "语音") {
+		t.Fatalf("unexpected transcription content: %q", res.RawText)
 	}
 }

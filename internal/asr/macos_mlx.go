@@ -14,9 +14,6 @@ import (
 	"github.com/EvilIrving/mediabrief/internal/media"
 )
 
-// MacOSMLXBackend runs Apple Silicon native MLX / SenseVoice speech recognition
-// (`sensevoice-asr`, `parakeet-mlx`, `mlx_whisper`, or `uvx mlx-whisper`) on
-// Apple Unified Memory GPU for maximum speed and accuracy on darwin/arm64.
 type MacOSMLXBackend struct {
 	GOOS       string
 	GOARCH     string
@@ -25,7 +22,6 @@ type MacOSMLXBackend struct {
 	RunFn      CommandRunner
 }
 
-// NewMacOSMLXBackend creates an Apple Silicon MLX / SenseVoice backend.
 func NewMacOSMLXBackend(toolsDir string) *MacOSMLXBackend {
 	return &MacOSMLXBackend{
 		GOOS:     runtime.GOOS,
@@ -35,7 +31,7 @@ func NewMacOSMLXBackend(toolsDir string) *MacOSMLXBackend {
 }
 
 type mlxRunner struct {
-	kind      string // sensevoice-asr, parakeet-mlx, mlx_whisper, uvx
+	kind      string
 	path      string
 	installed bool
 }
@@ -81,7 +77,7 @@ func (b *MacOSMLXBackend) detectRunner() mlxRunner {
 		searchDirs = append(searchDirs, "/opt/homebrew/bin", "/usr/local/bin")
 	}
 
-	directBins := []string{"sensevoice-asr", "parakeet-mlx", "mlx_whisper"}
+	directBins := []string{"sensevoice-asr", "mlx_whisper"}
 	for _, bin := range directBins {
 		if p := findBinaryInDirs(searchDirs, []string{bin}); p != "" {
 			return mlxRunner{kind: bin, path: p, installed: true}
@@ -100,7 +96,11 @@ func (b *MacOSMLXBackend) detectRunner() mlxRunner {
 	return mlxRunner{}
 }
 
-// Info reports availability and capabilities for Apple Silicon MLX / SenseVoice.
+func (b *MacOSMLXBackend) HasDirectRunner() bool {
+	r := b.detectRunner()
+	return r.installed && r.kind != "" && r.kind != "uvx"
+}
+
 func (b *MacOSMLXBackend) Info(_ context.Context) contracts.ASREngineInfo {
 	info := contracts.ASREngineInfo{
 		ID:           EngineMacOSMLX,
@@ -111,7 +111,7 @@ func (b *MacOSMLXBackend) Info(_ context.Context) contracts.ASREngineInfo {
 		DefaultModel: "mlx-community/whisper-large-v3-turbo",
 		Models: []string{
 			"mlx-community/whisper-large-v3-turbo",
-			"mlx-community/parakeet-tdt-0.6b-v2",
+			"mlx-community/whisper-small-mlx",
 			"sensevoice-small",
 		},
 	}
@@ -123,7 +123,7 @@ func (b *MacOSMLXBackend) Info(_ context.Context) contracts.ASREngineInfo {
 
 	r := b.detectRunner()
 	switch r.kind {
-	case "sensevoice-asr", "parakeet-mlx", "mlx_whisper":
+	case "sensevoice-asr", "mlx_whisper":
 		info.Available = true
 		info.Installed = true
 		info.Detail = fmt.Sprintf("Native Apple Silicon GPU via %s (%s).", r.kind, r.path)
@@ -134,20 +134,18 @@ func (b *MacOSMLXBackend) Info(_ context.Context) contracts.ASREngineInfo {
 	default:
 		info.Available = false
 		info.Installed = false
-		info.Detail = "Install sensevoice-asr, parakeet-mlx, or mlx_whisper (or uvx) to enable native Apple Silicon MLX."
+		info.Detail = "Install sensevoice-asr or mlx_whisper (or uvx) to enable native Apple Silicon MLX."
 	}
 	return info
 }
 
-// Transcribe runs the detected Apple Silicon MLX / SenseVoice CLI and parses
-// JSON, SRT, or plain-text output into normalized segments.
 func (b *MacOSMLXBackend) Transcribe(ctx context.Context, wavPath string, opts TranscribeOptions, onProgress func(Progress)) (TranscribeResult, error) {
 	if !isFile(wavPath) {
 		return TranscribeResult{}, fmt.Errorf("audio file not found: %s", wavPath)
 	}
 	r := b.detectRunner()
 	if r.kind == "" {
-		return TranscribeResult{}, fmt.Errorf("macos-mlx runner not available on %s/%s (install sensevoice-asr, parakeet-mlx, mlx_whisper, or uvx)", b.goos(), b.goarch())
+		return TranscribeResult{}, fmt.Errorf("macos-mlx runner not available on %s/%s (install sensevoice-asr, mlx_whisper, or uvx)", b.goos(), b.goarch())
 	}
 
 	tmpDir, err := os.MkdirTemp("", "mediabrief-mlx-*")
@@ -163,8 +161,6 @@ func (b *MacOSMLXBackend) Transcribe(ctx context.Context, wavPath string, opts T
 		switch r.kind {
 		case "sensevoice-asr":
 			model = "sensevoice-small"
-		case "parakeet-mlx":
-			model = "mlx-community/parakeet-tdt-0.6b-v2"
 		default:
 			model = "mlx-community/whisper-large-v3-turbo"
 		}
@@ -178,12 +174,6 @@ func (b *MacOSMLXBackend) Transcribe(ctx context.Context, wavPath string, opts T
 		args = []string{wavPath, "--format", "json"}
 		if opts.Language != "" && !strings.EqualFold(opts.Language, "auto") {
 			args = append(args, "--language", opts.Language)
-		}
-	case "parakeet-mlx":
-		bin = r.path
-		args = []string{wavPath, "--output-dir", tmpDir, "--output-format", "json"}
-		if opts.Model != "" {
-			args = append(args, "--model", opts.Model)
 		}
 	case "mlx_whisper":
 		bin = r.path
@@ -243,8 +233,6 @@ type mlxJSONOutput struct {
 	} `json:"sentences"`
 }
 
-// ParseMLXOutputBytes parses JSON, SRT, or plain-text output produced by
-// mlx_whisper, parakeet-mlx, or sensevoice-asr into normalized segments.
 func ParseMLXOutputBytes(data []byte) (string, []contracts.Segment, error) {
 	trimmed := strings.TrimSpace(strings.TrimPrefix(string(data), "\ufeff"))
 	if trimmed == "" {
@@ -285,7 +273,6 @@ func ParseMLXOutputBytes(data []byte) (string, []contracts.Segment, error) {
 		}
 	}
 
-	// Plain-text fallback
 	var segs []contracts.Segment
 	for _, line := range strings.Split(strings.ReplaceAll(trimmed, "\r\n", "\n"), "\n") {
 		t := strings.TrimSpace(line)
@@ -297,7 +284,6 @@ func ParseMLXOutputBytes(data []byte) (string, []contracts.Segment, error) {
 }
 
 func parseMLXOutput(outDir, stdout string) (string, []contracts.Segment, error) {
-	// Prefer JSON or SRT files written to outDir, falling back to stdout.
 	entries, err := os.ReadDir(outDir)
 	if err == nil {
 		for _, ext := range []string{".json", ".srt", ".vtt", ".txt"} {

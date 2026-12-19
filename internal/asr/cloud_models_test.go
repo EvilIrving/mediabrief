@@ -82,7 +82,6 @@ func TestCloudOpenAIBackend_MultipartVerboseJSON(t *testing.T) {
 		t.Errorf("unexpected Cloud TranscribeResult: %+v", res)
 	}
 
-	// Missing API key returns error cleanly.
 	unconfigured := NewCloudOpenAIBackend(srv.URL+"/v1", "", "")
 	info := unconfigured.Info(context.Background())
 	if info.Available || info.Installed {
@@ -132,8 +131,7 @@ func TestModelManager_IsInstalled(t *testing.T) {
 		t.Fatalf("expected unknown model to report IsInstalled=false")
 	}
 
-	// Zero-byte placeholder must not be treated as installed.
-	modelPath := filepath.Join(modelsDir, "ggml-small-q5_0.bin")
+	modelPath := filepath.Join(modelsDir, "ggml-small-q5_1.bin")
 	if err := os.WriteFile(modelPath, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -141,12 +139,25 @@ func TestModelManager_IsInstalled(t *testing.T) {
 		t.Fatalf("expected zero-byte model file to report IsInstalled=false")
 	}
 
-	// Non-empty model file reports installed.
 	if err := os.WriteFile(modelPath, []byte("weights"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if !mgr.IsInstalled(ModelSmallQ5) {
-		t.Fatalf("expected downloaded model %q to report IsInstalled=true", ModelSmallQ5)
+	if !mgr.IsInstalled(ModelSmallQ5) || !mgr.IsInstalled("small-q5_0") {
+		t.Fatalf("expected downloaded model %q and legacy alias to report IsInstalled=true", ModelSmallQ5)
+	}
+}
+
+func TestDefaultCatalog_AllSpecsHaveVerifiedSHA256AndURLs(t *testing.T) {
+	for _, spec := range append(DefaultCatalog(), DefaultVADSpec()) {
+		if len(strings.TrimSpace(spec.SHA256)) != 64 {
+			t.Errorf("model %q missing 64-hex SHA256: %q", spec.ID, spec.SHA256)
+		}
+		if spec.HuggingFaceURL == "" {
+			t.Errorf("model %q missing HuggingFaceURL", spec.ID)
+		}
+		if spec.Filename == "" || spec.SizeMB <= 0 {
+			t.Errorf("model %q invalid Filename/SizeMB: %+v", spec.ID, spec)
+		}
 	}
 }
 
@@ -206,13 +217,11 @@ func TestModelManager_ModelScopeFallbackToHuggingFaceAndSHA256(t *testing.T) {
 		t.Fatalf("downloaded model content mismatch: err=%v", err)
 	}
 
-	// Second Ensure hits local cache without any HTTP calls.
 	cachedPath, err := mgr.Ensure(context.Background(), ModelSmallQ5, MirrorModelScope, nil)
 	if err != nil || cachedPath != gotPath || hitHuggingFace != 1 {
 		t.Fatalf("expected cached Ensure hit without extra HTTP requests, got path=%q hf=%d err=%v", cachedPath, hitHuggingFace, err)
 	}
 
-	// SHA-256 mismatch rejects corrupted mirror payload and leaves no file.
 	badMgr := &ModelManager{
 		ModelsDir:  t.TempDir(),
 		HTTPClient: srv.Client(),
