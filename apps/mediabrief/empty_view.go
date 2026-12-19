@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/nsgo-dev/nsgo/base"
 	"github.com/nsgo-dev/nsgo/core"
@@ -10,11 +11,22 @@ import (
 	"github.com/nsgo-dev/nsgo/ui"
 )
 
-// emptyView renders S01 · Empty Start: quiet title, drag-and-drop zone, unified composer card.
+func mediaFileIcon(path string) func() *core.SVG {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".mp3", ".m4a", ".wav", ".flac", ".ogg":
+		return lucide.AudioLines
+	case ".mp4", ".mkv", ".mov", ".webm":
+		return lucide.Film
+	case ".srt", ".vtt":
+		return lucide.Captions
+	default:
+		return lucide.FileText
+	}
+}
+
 func (a *AppState) emptyView(cx *core.Scope) core.Node {
 	colors := themeOf(cx)
 
-	// Reactive sub-region for attached file pill so typing in emptyInput never steals focus.
 	filePillRegion := region(cx, func() string {
 		a.track()
 		return a.composerFile + "|" + a.settings.UILanguage
@@ -37,7 +49,7 @@ func (a *AppState) emptyView(cx *core.Scope) core.Node {
 				return core.Style{Background: colors.AccentTint(), BorderColor: colors.AccentDim()}
 			},
 			Children: []core.Node{
-				ui.Icon(lucide.FileText, 13, colors.AccentText),
+				ui.Icon(mediaFileIcon(a.composerFile), 13, colors.AccentText),
 				monoText(filepath.Base(a.composerFile), 12, ui.Medium, colors.AccentText),
 				ui.IconButton{
 					Icon:     lucide.X,
@@ -70,9 +82,10 @@ func (a *AppState) emptyView(cx *core.Scope) core.Node {
 			{Value: "ko", Label: "한국어", TestID: "empty-lang-ko"},
 		},
 		Style: core.Style{
-			Width:        core.Pt(98),
-			Height:       core.Pt(30),
+			Width:        core.Pt(84),
+			Height:       core.Pt(28),
 			CornerRadius: radiusControl,
+			FlexShrink:   core.NoShrink,
 		},
 	}
 
@@ -88,7 +101,10 @@ func (a *AppState) emptyView(cx *core.Scope) core.Node {
 		OnChange: a.setSummaryMode,
 		Options: []ui.Option[string]{
 			{Value: "standard", Label: a.tr("标准摘要", "Standard"), TestID: "mode-standard"},
-			{Value: "two_step", Label: a.tr("两步深度", "Two-Step"), TestID: "mode-two-step"},
+			{Value: "two_step", Label: a.tr("两步精读", "Two-Step"), TestID: "mode-two-step"},
+		},
+		Style: core.Style{
+			FlexShrink: core.NoShrink,
 		},
 	}
 
@@ -123,7 +139,6 @@ func (a *AppState) emptyView(cx *core.Scope) core.Node {
 			Direction:      core.Row,
 			AlignItems:     core.AlignCenter,
 			JustifyContent: core.JustifySpaceBetween,
-			Wrap:           core.Wrap,
 			Gap:            8,
 			Padding:        core.Edges{Top: 10},
 			Borders:        core.Edges{Top: 1},
@@ -136,8 +151,10 @@ func (a *AppState) emptyView(cx *core.Scope) core.Node {
 				Style: core.Style{
 					Direction:  core.Row,
 					AlignItems: core.AlignCenter,
-					Gap:        8,
-					Wrap:       core.Wrap,
+					Gap:        6,
+					FlexGrow:   1,
+					FlexShrink: core.Shrink(1),
+					MinWidth:   core.Pt(0),
 				},
 				Children: []core.Node{
 					ui.IconButton{
@@ -145,11 +162,12 @@ func (a *AppState) emptyView(cx *core.Scope) core.Node {
 						Label:    a.tr("选择本地文件", "Choose local file"),
 						Shortcut: "mod+o",
 						TestID:   "pick-local-file-btn",
-						Size:     30,
-						IconSize: 15,
+						Size:     28,
+						IconSize: 14.5,
 						Tint:     colors.TextMuted,
 						OnPress:  a.pickLocalMediaFile,
 					},
+					a.agioModelControls(cx, "empty-model-picker", "empty-effort-picker"),
 					langSelect,
 					modeTabs,
 				},
@@ -162,7 +180,7 @@ func (a *AppState) emptyView(cx *core.Scope) core.Node {
 		TestID: "empty-composer-card",
 		Style: core.Style{
 			Width:        core.Pct(100),
-			MaxWidth:     core.Pt(660),
+			MaxWidth:     core.Pt(740),
 			CornerRadius: radiusCard,
 			BorderWidth:  1,
 			Padding:      core.All(14),

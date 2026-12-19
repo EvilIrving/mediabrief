@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,18 +11,23 @@ import (
 	"strings"
 	"time"
 
+	"github.com/EvilIrving/mediabrief/internal/contracts"
+	"github.com/EvilIrving/mediabrief/internal/modelcatalog"
+	"github.com/EvilIrving/mediabrief/internal/search"
+	agio "github.com/nsgo-dev/nsgo-agio"
+	"github.com/nsgo-dev/nsgo-agio/agent"
+	"github.com/nsgo-dev/nsgo-agio/chatview"
+	"github.com/nsgo-dev/nsgo-agio/transcript"
 	"github.com/nsgo-dev/nsgo/base"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/desktop"
 	"github.com/nsgo-dev/nsgo/ui"
-
-	"github.com/EvilIrving/mediabrief/internal/contracts"
-	"github.com/EvilIrving/mediabrief/internal/llm"
-	"github.com/EvilIrving/mediabrief/internal/search"
+	"github.com/nsgo-dev/nsgo/ui/chat"
 )
 
 type AppState struct {
-	backend Backend
+	backend   Backend
+	agioModel *chatview.Model
 
 	settings contracts.Settings
 	sessions []contracts.Session
@@ -37,7 +43,6 @@ type AppState struct {
 	renamingSessionID string
 	confirmDeleteID   string
 
-	expandedTools   map[string]bool
 	actionInputText map[string]*core.Signal[string]
 
 	asrEngines    []contracts.ASREngineInfo
@@ -55,7 +60,7 @@ type AppState struct {
 	fetchingModels      bool
 	modelsFetchStatus   string
 	modelsFetchOK       bool
-	discoveredModels    map[string][]contracts.LLMModelInfo
+	discoveredModels    map[string][]string
 	downloadingModel    bool
 	modelDownloadStatus string
 	modelDownloadOK     bool
@@ -68,7 +73,9 @@ type AppState struct {
 
 	cx                  *core.Scope
 	toasts              *ui.Toaster
+	convStates          map[string]*chat.ConversationState
 	rev                 *core.Signal[int]
+	effortRev           *core.Signal[int]
 	sidebarOpen         *core.Signal[bool]
 	sidebarWidth        *core.Signal[core.Points]
 	sidebarSearchRef    *core.Ref
@@ -80,6 +87,7 @@ type AppState struct {
 	sidebarQuery        *core.Signal[string]
 	emptyInput          *core.Signal[string]
 	chatInput           *core.Signal[string]
+	chatAttachedFiles   *core.Signal[[]string]
 	transcriptQuery     *core.Signal[string]
 	draftBaseURL        *core.Signal[string]
 	draftAPIKey         *core.Signal[string]
@@ -139,9 +147,9 @@ func NewAppState(b Backend) *AppState {
 		settings.SummaryMode = "standard"
 	}
 	if settings.AgentBackend == "" {
-		settings.AgentBackend = "builtin"
+		settings.AgentBackend = "auto"
 	}
-	llm.NormalizeSettings(&settings)
+	contracts.NormalizeLLMSettings(&settings)
 	search.NormalizeSettings(&settings)
 	settings.SyncActiveProfiles()
 	if settings.ASREngine == "" {
@@ -169,18 +177,33 @@ func NewAppState(b Backend) *AppState {
 	engines := b.ListASREngines(ctx)
 	tools := b.ListToolsStatus(ctx)
 
+	contracts.NormalizeLLMSettings(&settings)
+	sanitizeSettingsModels(&settings, modelcatalog.Default())
+	settings.SyncActiveProfiles()
+
+	seededDiscovered := map[string][]string{}
+	for pid, prof := range settings.LLMProviders {
+		if len(prof.Models) == 0 {
+			continue
+		}
+		preset, _ := contracts.BuiltinPresetByID(pid)
+		proto := strings.ToLower(strings.TrimSpace(firstNonEmptyStr(prof.Protocol, preset.Protocol)))
+		baseURL := normalizePresetURL(firstNonEmptyStr(prof.BaseURL, preset.BaseURL))
+		seededDiscovered[pid+"|"+proto+"|"+baseURL] = slices.Clone(prof.Models)
+	}
+
 	return &AppState{
 		backend:             b,
 		settings:            settings.Clone(),
 		draftSettings:       settings.Clone(),
 		draftCustomProvider: settings.LLMProvider == "custom",
 		draftCustomProxy:    strings.TrimSpace(settings.ProxyURL) != "",
-		discoveredModels:    map[string][]contracts.LLMModelInfo{},
+		discoveredModels:    seededDiscovered,
 		activeRuns:          map[string]sessionRun{},
+		convStates:          map[string]*chat.ConversationState{},
 		sessions:            sessions,
 		readerTab:           "summary",
-		chatSplitWidth:      400,
-		expandedTools:       map[string]bool{},
+		chatSplitWidth:      430,
 		actionInputText:     map[string]*core.Signal[string]{},
 		asrEngines:          engines,
 		toolsStatus:         tools,
@@ -191,7 +214,39 @@ func (a *AppState) attach(cx *core.Scope) {
 	a.cx = cx
 	if a.rev == nil {
 		a.rev = core.NewSignal(cx, 0)
+		a.effortRev = core.NewSignal(cx, 0)
 		a.toasts = ui.NewToaster(cx)
+		a.agioModel = chatview.Bind(cx, a.backend.Agio())
+		a.agioModel.Keep = func(f core.File) (string, error) {
+			if f.Path != "" {
+				return f.Path, nil
+			}
+			tmpDir, err := os.MkdirTemp("", "mediabrief-attach-*")
+			if err != nil {
+				return "", err
+			}
+			dst := filepath.Join(tmpDir, filepath.Base(firstNonEmptyStr(f.Name, "attachment")))
+			rc, err := f.Open()
+			if err != nil {
+				return "", err
+			}
+			defer rc.Close()
+			data, err := io.ReadAll(rc)
+			if err != nil {
+				return "", err
+			}
+			if err := os.WriteFile(dst, data, 0o600); err != nil {
+				return "", err
+			}
+			return dst, nil
+		}
+		a.backend.SetEventHook(func(ev UIEvent) {
+			post := a.poster()
+			post(func() {
+				a.applyEvent(ev)
+			})
+		})
+
 		a.sidebarOpen = core.NewSignal(cx, !a.sidebarCollapsed)
 		a.sidebarWidth = core.NewSignal(cx, defaultSidebarWidth)
 		a.sidebarSearchRef = &core.Ref{}
@@ -203,6 +258,7 @@ func (a *AppState) attach(cx *core.Scope) {
 		a.sidebarQuery = core.NewSignal(cx, "")
 		a.emptyInput = core.NewSignal(cx, "")
 		a.chatInput = core.NewSignal(cx, "")
+		a.chatAttachedFiles = core.NewSignalFunc(cx, []string(nil), slices.Equal[[]string])
 		a.transcriptQuery = core.NewSignal(cx, "")
 		a.draftBaseURL = core.NewSignal(cx, a.settings.LLMBaseURL)
 		a.draftAPIKey = core.NewSignal(cx, a.settings.LLMAPIKey)
@@ -215,6 +271,90 @@ func (a *AppState) attach(cx *core.Scope) {
 		a.draftSearchAPIKey = core.NewSignal(cx, a.settings.SearchAPIKey)
 		a.bindShortcuts(cx)
 		desktop.OnOpenFiles(cx, a.handleOpenFiles)
+
+		cx.Effect(func() {
+			if a.agioModel == nil {
+				return
+			}
+			st := a.agioModel.State()
+			cx.Untrack(func() {
+				a.syncSessionsFromAgio(st)
+			})
+		})
+	}
+}
+
+func (a *AppState) syncSessionsFromAgio(st agio.State) {
+	changed := false
+	for i := range a.sessions {
+		sess := &a.sessions[i]
+		convID := a.backend.SessionConvID(sess.ID)
+		if convID == "" {
+			continue
+		}
+		conv := st.Conversation(convID)
+		if conv == nil {
+			continue
+		}
+		dirty := false
+		if conv.Model != "" && sess.AgioModel != conv.Model {
+			sess.AgioModel = conv.Model
+			dirty = true
+		}
+		if conv.Effort != "" && sess.AgioEffort != conv.Effort {
+			sess.AgioEffort = conv.Effort
+			dirty = true
+		}
+		if sess.AgioTier != conv.Tier {
+			sess.AgioTier = conv.Tier
+			dirty = true
+		}
+		if conv.Cursor != "" && sess.AgioCursor != conv.Cursor {
+			sess.AgioCursor = conv.Cursor
+			dirty = true
+		}
+		earlier := fromAgioEarlier(conv.Earlier)
+		if !slices.Equal(sess.AgioEarlier, earlier) {
+			sess.AgioEarlier = earlier
+			dirty = true
+		}
+		if conv.Err != "" && sess.Status != contracts.StatusFailed {
+			sess.Status = contracts.StatusFailed
+			sess.StageNote = conv.Err
+			dirty = true
+		}
+		if !conv.Running && !conv.Starting && len(conv.Turns) > 0 {
+			last := conv.Turns[len(conv.Turns)-1]
+			switch last.Status {
+			case transcript.Failed:
+				if sess.Status != contracts.StatusFailed {
+					sess.Status = contracts.StatusFailed
+					sess.StageNote = firstNonEmptyStr(last.Err, a.tr("执行失败", "Execution failed"))
+					dirty = true
+				}
+			case transcript.Cancelled:
+				if isSessionBusy(sess.Status) {
+					reconcileInterruptedSession(sess, a.tr("已停止当前任务", "Stopped"))
+					dirty = true
+				}
+			case transcript.Completed:
+				if isSessionBusy(sess.Status) && sess.PendingAction == nil {
+					if sess.Summary != nil && strings.TrimSpace(sess.Summary.SummaryMarkdown) != "" {
+						sess.Status = contracts.StatusReady
+					} else {
+						sess.Status = contracts.StatusIdle
+					}
+					dirty = true
+				}
+			}
+		}
+		if dirty {
+			_ = a.backend.SaveSession(*sess)
+			changed = true
+		}
+	}
+	if changed {
+		a.invalidate()
 	}
 }
 
@@ -224,10 +364,23 @@ func (a *AppState) track() {
 	}
 }
 
+func (a *AppState) trackEffort() {
+	if a.effortRev != nil {
+		a.effortRev.Get()
+	}
+}
+
+func (a *AppState) invalidateEffort() {
+	if a.effortRev != nil {
+		a.effortRev.Update(func(n int) int { return n + 1 })
+	}
+}
+
 func (a *AppState) invalidate() {
 	if a.rev != nil {
 		a.rev.Update(func(n int) int { return n + 1 })
 	}
+	a.invalidateEffort()
 }
 
 func (a *AppState) bump() {
@@ -285,6 +438,15 @@ func (a *AppState) findSession(id string) *contracts.Session {
 		}
 	}
 	return nil
+}
+
+func (a *AppState) conversationStateFor(cx *core.Scope, sessionID string) *chat.ConversationState {
+	if st, ok := a.convStates[sessionID]; ok && st != nil {
+		return st
+	}
+	st := chat.NewConversationState(cx)
+	a.convStates[sessionID] = st
+	return st
 }
 
 func (a *AppState) actionInputSignal(actionID string) *core.Signal[string] {
@@ -360,7 +522,7 @@ func (a *AppState) activeASRStatus() (string, bool) {
 	var status string
 	switch {
 	case ready:
-		status = a.tr("就绪", "Ready")
+		status = a.tr("已就绪", "Ready")
 	case chosen.Available && !chosen.Installed:
 		status = a.tr("待安装", "Install")
 	case !chosen.Available && chosen.ID == "cloud-openai":
@@ -371,9 +533,161 @@ func (a *AppState) activeASRStatus() (string, bool) {
 	return fmt.Sprintf("%s · %s", chosen.Accelerator, status), ready
 }
 
-func (a *AppState) activeASRBadge() string {
-	label, _ := a.activeASRStatus()
-	return label
+func (a *AppState) activeAgioModel() (agent.Model, bool) {
+	if a.agioModel == nil {
+		return agent.Model{}, false
+	}
+	st := a.agioModel.State()
+	models := st.Models()
+	if len(models) == 0 {
+		return agent.Model{}, false
+	}
+	if sess := a.activeSession(); sess != nil && sess.AgioModel != "" {
+		if m, ok := st.Model(sess.AgioModel); ok {
+			return m, true
+		}
+	}
+	if a.settings.AgioLastModel != "" {
+		for _, m := range models {
+			if m.Key() == a.settings.AgioLastModel {
+				return m, true
+			}
+		}
+	}
+	for _, m := range models {
+		if m.Default {
+			return m, true
+		}
+	}
+	return models[0], true
+}
+
+func (a *AppState) activeAgentStatus() (string, bool) {
+	if a.agioModel == nil {
+		return a.tr("Agent 检测中", "Detecting Agents"), false
+	}
+	st := a.agioModel.State()
+	if m, ok := a.activeAgioModel(); ok {
+		return fmt.Sprintf("%s · %s", m.Tool.Name(), a.tr("已就绪", "Ready")), true
+	}
+	if st.Discovering {
+		return a.tr("扫描本机 Agent…", "Scanning local agents…"), false
+	}
+	return a.tr("本地直通 · 免模型", "Local Direct · No LLM"), false
+}
+
+func (a *AppState) selectPreferredModel(modelKey string) {
+	a.settings.AgioLastModel = modelKey
+	a.draftSettings.AgioLastModel = modelKey
+	_ = a.backend.SaveSettings(a.settings)
+
+	if sess := a.activeSession(); sess != nil {
+		sess.AgioModel = modelKey
+		_ = a.backend.SaveSession(*sess)
+		if convID := a.backend.SessionConvID(sess.ID); convID != "" && a.agioModel != nil {
+			key := modelKey
+			a.agioModel.Do(func(b agio.Backend) error {
+				return b.Choose(convID, agio.Choice{Model: &key})
+			}, nil)
+		}
+	}
+	a.invalidate()
+}
+
+func (a *AppState) currentEffortFor(m agent.Model) string {
+	cur := a.settings.AgioLastEffort
+	if sess := a.activeSession(); sess != nil && sess.AgioEffort != "" {
+		cur = sess.AgioEffort
+	}
+	if cur == "" || !m.HasEffort(cur) {
+		if len(m.Efforts) > 0 {
+			cur = firstNonEmptyStr(m.DefaultEffort, m.Efforts[0])
+		}
+	}
+	return cur
+}
+
+func (a *AppState) selectPreferredEffort(effort string) {
+	effort = strings.TrimSpace(effort)
+	if effort == "" {
+		return
+	}
+	prevSetting := a.settings.AgioLastEffort
+	a.settings.AgioLastEffort = effort
+	a.draftSettings.AgioLastEffort = effort
+
+	sess := a.activeSession()
+	prevSessEffort := ""
+	if sess != nil {
+		prevSessEffort = sess.AgioEffort
+		sess.AgioEffort = effort
+	}
+	if prevSetting == effort && (sess == nil || prevSessEffort == effort) {
+		return
+	}
+
+	// Update effort picker reactively without triggering a full-app invalidation,
+	// popover remount, or macOS menu bar rebuild.
+	a.invalidateEffort()
+
+	_ = a.backend.SaveSettings(a.settings)
+	if sess != nil {
+		_ = a.backend.SaveSession(*sess)
+		if convID := a.backend.SessionConvID(sess.ID); convID != "" && a.agioModel != nil {
+			lvl := effort
+			a.agioModel.Do(func(b agio.Backend) error {
+				return b.Choose(convID, agio.Choice{Effort: &lvl})
+			}, nil)
+		}
+	}
+}
+
+func (a *AppState) toggleAgioTool(tool agent.Tool, enabled bool) {
+	name := string(tool)
+	list := slices.DeleteFunc(slices.Clone(a.settings.AgioDisabledAgents), func(v string) bool {
+		return v == name
+	})
+	if !enabled {
+		list = append(list, name)
+	}
+	a.settings.AgioDisabledAgents = list
+	a.draftSettings.AgioDisabledAgents = slices.Clone(list)
+	_ = a.backend.SaveSettings(a.settings)
+	if a.agioModel != nil {
+		a.agioModel.Do(func(b agio.Backend) error {
+			return b.Enable(tool, enabled)
+		}, nil)
+	}
+	a.invalidate()
+}
+
+func (a *AppState) toggleAgioModels(keys []string, enabled bool) {
+	if len(keys) == 0 {
+		return
+	}
+	keySet := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		if t := strings.TrimSpace(k); t != "" {
+			keySet[t] = true
+		}
+	}
+	list := slices.DeleteFunc(slices.Clone(a.settings.AgioDisabledModels), func(v string) bool {
+		return keySet[v]
+	})
+	if !enabled {
+		for k := range keySet {
+			list = append(list, k)
+		}
+		slices.Sort(list)
+	}
+	a.settings.AgioDisabledModels = list
+	a.draftSettings.AgioDisabledModels = slices.Clone(list)
+	_ = a.backend.SaveSettings(a.settings)
+	if a.agioModel != nil {
+		a.agioModel.Do(func(b agio.Backend) error {
+			return b.EnableModels(keys, enabled)
+		}, nil)
+	}
 }
 
 func (a *AppState) startNewSession() {
@@ -396,6 +710,7 @@ func (a *AppState) selectSession(id string) {
 	a.activeSessionID = id
 	if s := a.activeSession(); s != nil {
 		a.readerOpen = s.Bundle != nil || s.Summary != nil
+		_, _ = a.backend.EnsureSessionConversation(*s)
 	} else {
 		a.readerOpen = false
 	}
@@ -407,6 +722,7 @@ func (a *AppState) selectSession(id string) {
 
 func (a *AppState) deleteSession(id string) {
 	a.cancelSessionRun(id)
+	delete(a.convStates, id)
 	if a.activeSessionID == id {
 		a.activeSessionID = ""
 		a.readerOpen = false
@@ -448,6 +764,12 @@ func (a *AppState) commitRenameSession() {
 			sess.Title = next
 			sess.UpdatedAt = time.Now()
 			_ = a.backend.SaveSession(*sess)
+			if convID := a.backend.SessionConvID(id); convID != "" && a.agioModel != nil {
+				title := next
+				a.agioModel.Do(func(b agio.Backend) error {
+					return b.Choose(convID, agio.Choice{Title: &title})
+				}, nil)
+			}
 		}
 	}
 	a.bump()
@@ -547,9 +869,9 @@ func (a *AppState) openSettingsAt(category string) {
 		a.settingsQuery.Set("")
 	}
 	a.draftSettings = a.settings.Clone()
-	a.draftSettings.AgentBackend = "builtin"
+	contracts.NormalizeLLMSettings(&a.draftSettings)
 	a.draftSettings.SyncActiveProfiles()
-	a.draftCustomProvider = a.settings.LLMProvider == "custom"
+	a.draftCustomProvider = a.draftSettings.LLMProvider == "custom"
 	a.draftCustomProxy = strings.TrimSpace(a.settings.ProxyURL) != ""
 	a.settingsSaved = false
 	a.settingsSaveErr = ""
@@ -564,17 +886,17 @@ func (a *AppState) openSettingsAt(category string) {
 	a.searchTestStatus = ""
 	a.searchTestOK = false
 	if a.draftBaseURL != nil {
-		a.draftBaseURL.Set(a.settings.LLMBaseURL)
-		a.draftAPIKey.Set(a.settings.LLMAPIKey)
-		a.draftModel.Set(a.settings.LLMModel)
-		a.draftCookieFile.Set(a.settings.CookieFile)
-		a.draftProxyURL.Set(a.settings.ProxyURL)
-		a.draftCloudASRURL.Set(a.settings.CloudASRURL)
-		a.draftCloudASRKey.Set(a.settings.CloudASRKey)
+		a.draftBaseURL.Set(a.draftSettings.LLMBaseURL)
+		a.draftAPIKey.Set(a.draftSettings.LLMAPIKey)
+		a.draftModel.Set(a.draftSettings.LLMModel)
+		a.draftCookieFile.Set(a.draftSettings.CookieFile)
+		a.draftProxyURL.Set(a.draftSettings.ProxyURL)
+		a.draftCloudASRURL.Set(a.draftSettings.CloudASRURL)
+		a.draftCloudASRKey.Set(a.draftSettings.CloudASRKey)
 	}
 	if a.draftSearchBaseURL != nil {
-		a.draftSearchBaseURL.Set(a.settings.SearchBaseURL)
-		a.draftSearchAPIKey.Set(a.settings.SearchAPIKey)
+		a.draftSearchBaseURL.Set(a.draftSettings.SearchBaseURL)
+		a.draftSearchAPIKey.Set(a.draftSettings.SearchAPIKey)
 	}
 	a.syncDraftASRModelForSelectedEngine()
 	a.showingSettings = true
@@ -589,7 +911,6 @@ func (a *AppState) closeSettings() {
 }
 
 func (a *AppState) persistSettings(refreshPlatform bool) {
-	a.draftSettings.AgentBackend = "builtin"
 	if a.draftBaseURL != nil {
 		a.draftSettings.LLMBaseURL = strings.TrimSpace(a.draftBaseURL.Get())
 		a.draftSettings.LLMAPIKey = strings.TrimSpace(a.draftAPIKey.Get())
@@ -612,7 +933,6 @@ func (a *AppState) persistSettings(refreshPlatform bool) {
 	}
 	a.draftSettings.SearchProvider = normalizeSearchProviderID(a.draftSettings.SearchProvider, a.draftSettings.SearchBaseURL)
 	a.draftSettings.LLMProvider = a.activeProviderPreset()
-	a.sanitizeDraftReasoningEffort()
 	a.draftSettings.SyncActiveProfiles()
 	if sel := a.selectedDraftASREngine(); sel != nil && sel.ID == "cloud-openai" && a.draftSettings.ASRModel != "" {
 		a.draftSettings.CloudASRModel = a.draftSettings.ASRModel
@@ -675,11 +995,6 @@ func (a *AppState) commitSettingsTextFields(silent bool) {
 	if changed || !silent {
 		a.persistSettings(cloudChanged)
 	}
-}
-
-func (a *AppState) saveSettingsDraft() {
-	a.draftSettings.LLMProvider = a.activeProviderPreset()
-	a.persistSettings(true)
 }
 
 func normalizePresetURL(raw string) string {
@@ -751,7 +1066,20 @@ func (a *AppState) draftModelsCacheKey() string {
 	return a.activeProviderPreset() + "|" + strings.ToLower(strings.TrimSpace(a.draftSettings.LLMProtocol)) + "|" + normalizePresetURL(a.currentDraftBaseURL())
 }
 
-const maxDisplayedModelChips = 12
+func (a *AppState) availableDraftModels() (models []string, fromOnline bool) {
+	curModel := a.currentDraftModel()
+	limit := modelcatalog.MaxModelsPerVendor
+	if a.activeProviderPreset() == "custom" {
+		limit = 12
+	}
+	if list := a.discoveredModels[a.draftModelsCacheKey()]; len(list) > 0 {
+		return capDisplayedModels(list, curModel, limit), true
+	}
+	if spec, ok := contracts.BuiltinPresetByID(a.activeProviderPreset()); ok && len(spec.Models) > 0 {
+		return capDisplayedModels(spec.Models, curModel, limit), false
+	}
+	return nil, false
+}
 
 func capDisplayedModels(full []string, curModel string, limit int) []string {
 	if limit <= 0 || len(full) <= limit {
@@ -775,70 +1103,14 @@ func capDisplayedModels(full []string, curModel string, limit int) []string {
 	return out
 }
 
-func (a *AppState) availableDraftModels() (models []string, fromOnline bool) {
-	curModel := a.currentDraftModel()
-	if list := a.discoveredModels[a.draftModelsCacheKey()]; len(list) > 0 {
-		out := make([]string, 0, len(list))
-		for _, m := range list {
-			out = append(out, m.ID)
-		}
-		return capDisplayedModels(out, curModel, maxDisplayedModelChips), true
-	}
-	if spec, ok := llm.ProviderByID(a.activeProviderPreset()); ok && len(spec.Models) > 0 {
-		return capDisplayedModels(spec.Models, curModel, maxDisplayedModelChips), false
-	}
-	return nil, false
-}
-
-func (a *AppState) currentDraftModelInfo() (contracts.LLMModelInfo, bool) {
-	curModel := a.currentDraftModel()
-	if curModel == "" {
-		return contracts.LLMModelInfo{}, false
-	}
-	for _, m := range a.discoveredModels[a.draftModelsCacheKey()] {
-		if strings.EqualFold(m.ID, curModel) && hasNonZeroModelSpecs(m) {
-			return m, true
-		}
-	}
-	return a.backend.ResolveLLMModel(a.activeProviderPreset(), curModel)
-}
-
-func (a *AppState) sanitizeDraftReasoningEffort() {
-	eff := strings.ToLower(strings.TrimSpace(a.draftSettings.LLMReasoningEffort))
-	if eff == "" || eff == "auto" || eff == "default" {
-		a.draftSettings.LLMReasoningEffort = ""
-		return
-	}
-	if info, ok := a.currentDraftModelInfo(); ok {
-		if !info.Reasoning || !slices.ContainsFunc(info.ReasoningEfforts, func(v string) bool {
-			return strings.EqualFold(v, eff)
-		}) {
-			a.draftSettings.LLMReasoningEffort = ""
-			return
-		}
-	}
-	a.draftSettings.LLMReasoningEffort = eff
-}
-
-func (a *AppState) setLLMReasoningEffort(effort string) {
-	eff := strings.ToLower(strings.TrimSpace(effort))
-	if eff == "auto" || eff == "default" {
-		eff = ""
-	}
-	a.draftSettings.LLMReasoningEffort = eff
-	a.sanitizeDraftReasoningEffort()
-	a.persistSettings(false)
-}
-
 func (a *AppState) activeProviderPreset() string {
 	if a.draftCustomProvider {
 		return "custom"
 	}
-	detected := llm.DetectProviderID(a.draftSettings.LLMProtocol, a.currentDraftBaseURL())
-	if spec, ok := llm.ProviderByID(detected); ok && strings.EqualFold(a.draftSettings.LLMProtocol, spec.Protocol) {
+	if spec, ok := contracts.BuiltinPresetByID(a.draftSettings.LLMProvider); ok {
 		return spec.ID
 	}
-	return "custom"
+	return "deepseek"
 }
 
 func (a *AppState) applyProviderPreset(presetID string) {
@@ -847,74 +1119,38 @@ func (a *AppState) applyProviderPreset(presetID string) {
 	a.llmTestOK = false
 	a.modelsFetchStatus = ""
 	a.modelsFetchOK = false
+
 	if presetID == "custom" {
 		prof := a.draftSettings.LLMProviders["custom"]
 		a.draftCustomProvider = true
 		a.draftSettings.LLMProvider = "custom"
-		proto := strings.TrimSpace(prof.Protocol)
-		if proto == "" {
-			proto = "openai"
-		}
+		proto := firstNonEmptyStr(prof.Protocol, "gateway")
 		a.draftSettings.LLMProtocol = proto
-		baseURL := strings.TrimSpace(prof.BaseURL)
-		if baseURL == "" {
-			baseURL = llm.DefaultBaseURLForProtocol(proto)
-		}
-		a.setDraftBaseURL(baseURL)
-		model := strings.TrimSpace(prof.Model)
-		if model == "" {
-			model = llm.DefaultModelForProtocol(proto)
-		}
-		a.setDraftModel(model)
+		a.setDraftBaseURL(strings.TrimSpace(prof.BaseURL))
+		a.setDraftModel(strings.TrimSpace(prof.Model))
 		a.setDraftAPIKey(strings.TrimSpace(prof.APIKey))
 		a.draftSettings.LLMReasoningEffort = strings.TrimSpace(prof.ReasoningEffort)
-		a.sanitizeDraftReasoningEffort()
 		a.persistSettings(false)
 		return
 	}
-	spec, ok := llm.ProviderByID(presetID)
+
+	spec, ok := contracts.BuiltinPresetByID(presetID)
 	if !ok {
 		return
 	}
 	prof, hasProf := a.draftSettings.LLMProviders[spec.ID]
 	a.draftCustomProvider = false
-	a.draftSettings.AgentBackend = "builtin"
 	a.draftSettings.LLMProvider = spec.ID
-	a.draftSettings.LLMProtocol = spec.Protocol
-	a.setDraftBaseURL(spec.BaseURL)
+	a.draftSettings.LLMProtocol = firstNonEmptyStr(prof.Protocol, spec.Protocol)
+	a.setDraftBaseURL(firstNonEmptyStr(prof.BaseURL, spec.BaseURL))
 	a.setDraftAPIKey(strings.TrimSpace(prof.APIKey))
-	savedModel := strings.TrimSpace(prof.Model)
-	if hasProf && savedModel != "" {
-		a.setDraftModel(savedModel)
-	} else if online, ok := a.discoveredModels[a.draftModelsCacheKey()]; ok && len(online) > 0 {
-		a.setDraftModel(online[0].ID)
+	if hasProf && strings.TrimSpace(prof.Model) != "" {
+		a.setDraftModel(strings.TrimSpace(prof.Model))
 	} else {
 		a.setDraftModel(spec.DefaultModel)
 	}
 	a.draftSettings.LLMReasoningEffort = strings.TrimSpace(prof.ReasoningEffort)
-	a.sanitizeDraftReasoningEffort()
 	a.persistSettings(false)
-}
-
-func (a *AppState) isKnownCatalogOrPresetModel(modelID string) bool {
-	trimmed := strings.TrimSpace(modelID)
-	if trimmed == "" {
-		return false
-	}
-	if llm.IsPresetModel(trimmed) {
-		return true
-	}
-	if _, ok := a.backend.ResolveLLMModel("", trimmed); ok {
-		return true
-	}
-	for _, list := range a.discoveredModels {
-		for _, m := range list {
-			if strings.EqualFold(m.ID, trimmed) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func (a *AppState) setLLMProtocol(protocol string) {
@@ -923,25 +1159,20 @@ func (a *AppState) setLLMProtocol(protocol string) {
 	a.modelsFetchStatus = ""
 	a.modelsFetchOK = false
 	a.draftSettings.LLMProtocol = protocol
-	curURL := a.currentDraftBaseURL()
-	if curURL == "" || llm.IsPresetBaseURL(curURL) {
-		newURL := llm.DefaultBaseURLForProtocol(protocol)
-		a.setDraftBaseURL(newURL)
-		if !a.draftCustomProvider {
-			a.draftSettings.LLMProvider = llm.DetectProviderID(protocol, newURL)
-		}
-	}
-	curModel := a.currentDraftModel()
-	if curModel == "" || a.isKnownCatalogOrPresetModel(curModel) {
-		a.setDraftModel(llm.DefaultModelForProtocol(protocol))
-	}
-	a.sanitizeDraftReasoningEffort()
 	a.persistSettings(false)
 }
 
 func (a *AppState) selectDraftLLMModel(modelID string) {
 	a.setDraftModel(modelID)
-	a.sanitizeDraftReasoningEffort()
+	a.persistSettings(false)
+}
+
+func (a *AppState) setLLMReasoningEffort(effort string) {
+	eff := strings.ToLower(strings.TrimSpace(effort))
+	if eff == "auto" || eff == "default" {
+		eff = ""
+	}
+	a.draftSettings.LLMReasoningEffort = eff
 	a.persistSettings(false)
 }
 
@@ -949,18 +1180,8 @@ func (a *AppState) fetchLatestLLMModels() {
 	if a.fetchingModels {
 		return
 	}
-	snap := a.draftSettings
-	snap.LLMProvider = a.activeProviderPreset()
-	if a.draftBaseURL != nil {
-		snap.LLMBaseURL = strings.TrimSpace(a.draftBaseURL.Get())
-		snap.LLMAPIKey = strings.TrimSpace(a.draftAPIKey.Get())
-		snap.LLMModel = strings.TrimSpace(a.draftModel.Get())
-		if a.draftCustomProxy {
-			snap.ProxyURL = strings.TrimSpace(a.draftProxyURL.Get())
-		} else {
-			snap.ProxyURL = ""
-		}
-	}
+	a.commitSettingsTextFields(true)
+	snap := a.draftSettings.Clone()
 	cacheKey := a.draftModelsCacheKey()
 	a.fetchingModels = true
 	a.modelsFetchStatus = ""
@@ -979,31 +1200,23 @@ func (a *AppState) fetchLatestLLMModels() {
 				a.modelsFetchStatus = err.Error()
 			} else if len(models) == 0 {
 				a.modelsFetchOK = false
-				a.modelsFetchStatus = a.tr("未查询到近两年的可用模型", "No recent models found")
+				a.modelsFetchStatus = a.tr("接口未返回可用模型", "No models returned")
 			} else {
 				a.discoveredModels[cacheKey] = models
 				a.modelsFetchOK = true
-				a.modelsFetchStatus = fmt.Sprintf(a.tr("已获取 %d 个最新模型", "Fetched %d latest models"), len(models))
-				cur := a.currentDraftModel()
-				inModels := false
-				for _, m := range models {
-					if strings.EqualFold(m.ID, cur) {
-						inModels = true
-						break
-					}
+				a.modelsFetchStatus = fmt.Sprintf(a.tr("已获取 %d 个模型", "Fetched %d models"), len(models))
+				pid := a.activeProviderPreset()
+				if a.draftSettings.LLMProviders == nil {
+					a.draftSettings.LLMProviders = map[string]contracts.LLMProviderProfile{}
 				}
-				if cur == "" || (!inModels && a.isKnownCatalogOrPresetModel(cur)) {
-					a.setDraftModel(models[0].ID)
-					a.sanitizeDraftReasoningEffort()
-					a.persistSettings(false)
-					return
+				prof := a.draftSettings.LLMProviders[pid]
+				prof.Models = slices.Clone(models)
+				a.draftSettings.LLMProviders[pid] = prof
+				if a.currentDraftModel() == "" {
+					a.setDraftModel(models[0])
 				}
-				prevEffort := a.draftSettings.LLMReasoningEffort
-				a.sanitizeDraftReasoningEffort()
-				if a.draftSettings.LLMReasoningEffort != prevEffort {
-					a.persistSettings(false)
-					return
-				}
+				a.persistSettings(false)
+				return
 			}
 			a.invalidate()
 		})
@@ -1014,18 +1227,8 @@ func (a *AppState) testLLMConnection() {
 	if a.testingLLM {
 		return
 	}
-	snap := a.draftSettings
-	snap.LLMProvider = a.activeProviderPreset()
-	if a.draftBaseURL != nil {
-		snap.LLMBaseURL = strings.TrimSpace(a.draftBaseURL.Get())
-		snap.LLMAPIKey = strings.TrimSpace(a.draftAPIKey.Get())
-		snap.LLMModel = strings.TrimSpace(a.draftModel.Get())
-		if a.draftCustomProxy {
-			snap.ProxyURL = strings.TrimSpace(a.draftProxyURL.Get())
-		} else {
-			snap.ProxyURL = ""
-		}
-	}
+	a.commitSettingsTextFields(true)
+	snap := a.draftSettings.Clone()
 	a.testingLLM = true
 	a.llmTestStatus = ""
 	a.llmTestOK = false
@@ -1043,10 +1246,7 @@ func (a *AppState) testLLMConnection() {
 				a.llmTestStatus = err.Error()
 			} else {
 				a.llmTestOK = true
-				if detail == "" {
-					detail = a.tr("连接成功", "Connected")
-				}
-				a.llmTestStatus = detail
+				a.llmTestStatus = firstNonEmptyStr(detail, a.tr("连接正常", "Connected"))
 			}
 			a.invalidate()
 		})
@@ -1110,19 +1310,7 @@ func (a *AppState) testSearchConnection() {
 		return
 	}
 	a.commitSettingsTextFields(true)
-	snap := a.draftSettings
-	if a.draftSearchBaseURL != nil {
-		snap.SearchBaseURL = strings.TrimSpace(a.draftSearchBaseURL.Get())
-		snap.SearchAPIKey = strings.TrimSpace(a.draftSearchAPIKey.Get())
-	}
-	snap.SearchProvider = normalizeSearchProviderID(snap.SearchProvider, snap.SearchBaseURL)
-	if a.draftBaseURL != nil {
-		if a.draftCustomProxy {
-			snap.ProxyURL = strings.TrimSpace(a.draftProxyURL.Get())
-		} else {
-			snap.ProxyURL = ""
-		}
-	}
+	snap := a.draftSettings.Clone()
 	a.testingSearch = true
 	a.searchTestStatus = ""
 	a.searchTestOK = false
@@ -1140,10 +1328,7 @@ func (a *AppState) testSearchConnection() {
 				a.searchTestStatus = err.Error()
 			} else {
 				a.searchTestOK = true
-				if detail == "" {
-					detail = a.tr("连接成功", "Connected")
-				}
-				a.searchTestStatus = detail
+				a.searchTestStatus = firstNonEmptyStr(detail, a.tr("连接正常", "Connected"))
 			}
 			a.invalidate()
 		})
@@ -1165,10 +1350,7 @@ func (a *AppState) pickCookieFile() {
 		if len(files) == 0 {
 			return
 		}
-		path := files[0].Path
-		if path == "" {
-			path = files[0].Name
-		}
+		path := firstNonEmptyStr(files[0].Path, files[0].Name)
 		a.draftSettings.CookieFile = path
 		if a.draftCookieFile != nil {
 			a.draftCookieFile.Set(path)
@@ -1199,10 +1381,7 @@ func (a *AppState) pickActionCookieFile(actionID string) {
 		if len(files) == 0 {
 			return
 		}
-		path := files[0].Path
-		if path == "" {
-			path = files[0].Name
-		}
+		path := firstNonEmptyStr(files[0].Path, files[0].Name)
 		if sig := a.actionInputSignal(actionID); sig != nil {
 			sig.Set(path)
 		}
@@ -1226,10 +1405,6 @@ func (a *AppState) setCustomProxyMode(custom bool) {
 		}
 	}
 	a.persistSettings(false)
-}
-
-func (a *AppState) setProxyMode(custom bool) {
-	a.setCustomProxyMode(custom)
 }
 
 func (a *AppState) setASREngine(id string) {
@@ -1274,11 +1449,9 @@ func (a *AppState) syncDraftASRModelForEngine(eng contracts.ASREngineInfo) {
 	if len(eng.Models) == 0 {
 		return
 	}
-	if eng.ID == "cloud-openai" {
-		if slices.Contains(eng.Models, a.draftSettings.CloudASRModel) {
-			a.draftSettings.ASRModel = a.draftSettings.CloudASRModel
-			return
-		}
+	if eng.ID == "cloud-openai" && slices.Contains(eng.Models, a.draftSettings.CloudASRModel) {
+		a.draftSettings.ASRModel = a.draftSettings.CloudASRModel
+		return
 	}
 	if !slices.Contains(eng.Models, a.draftSettings.ASRModel) {
 		if eng.DefaultModel != "" && slices.Contains(eng.Models, eng.DefaultModel) {
@@ -1312,10 +1485,7 @@ func (a *AppState) downloadSelectedASRModel() {
 	if modelID == "" {
 		modelID = "sensevoice-small-q8_0"
 	}
-	mirror := a.draftSettings.ModelMirror
-	if mirror == "" {
-		mirror = "modelscope"
-	}
+	mirror := firstNonEmptyStr(a.draftSettings.ModelMirror, "modelscope")
 
 	a.downloadingModel = true
 	a.modelDownloadStatus = a.tr("正在下载模型…", "Downloading model…")
@@ -1394,16 +1564,9 @@ func (a *AppState) updateYTDLPAndRetry() {
 		return
 	}
 	sessID := sess.ID
-	retryText := sess.SourceURL
+	retryText := firstNonEmptyStr(sess.SourceURL, sess.Title)
 	retryFile := sess.LocalFile
-	if retryText == "" && retryFile == "" {
-		for i := len(sess.Messages) - 1; i >= 0; i-- {
-			if sess.Messages[i].Role == contracts.RoleUser && strings.TrimSpace(sess.Messages[i].Content) != "" {
-				retryText = sess.Messages[i].Content
-				break
-			}
-		}
-	}
+
 	a.updatingYTDLP = true
 	sess.Status = contracts.StatusExploring
 	sess.StageNote = a.tr("正在更新 yt-dlp", "Updating yt-dlp")
@@ -1435,7 +1598,7 @@ func (a *AppState) updateYTDLPAndRetry() {
 				_ = a.backend.SaveSession(*cur)
 			}
 			a.invalidate()
-			a.runSendUserMessage(sessID, retryText, retryFile)
+			a.dispatchSessionTurn(sessID, retryText, retryFile)
 		})
 	}()
 }
@@ -1455,10 +1618,7 @@ func (a *AppState) pickLocalMediaFile() {
 		if len(files) == 0 {
 			return
 		}
-		path := files[0].Path
-		if path == "" {
-			path = files[0].Name
-		}
+		path := firstNonEmptyStr(files[0].Path, files[0].Name)
 		a.attachLocalMediaPath(path)
 	}
 	if a.pickFiles != nil {
@@ -1493,10 +1653,7 @@ func (a *AppState) handleFileDrop(uris []string) {
 		if err != nil {
 			continue
 		}
-		path := f.Path
-		if path == "" {
-			path = f.Name
-		}
+		path := firstNonEmptyStr(f.Path, f.Name)
 		if path != "" {
 			a.attachLocalMediaPath(path)
 			return
@@ -1549,11 +1706,14 @@ func (a *AppState) submitEmptyComposer() {
 	if strings.HasPrefix(text, "http://") || strings.HasPrefix(text, "https://") {
 		sourceURL = strings.Fields(text)[0]
 	}
-	userDisplay := text
-	if userDisplay == "" && localFile != "" {
-		userDisplay = a.tr("整理本地文件：", "Summarize local file: ") + filepath.Base(localFile)
-	} else if localFile != "" {
-		userDisplay = text + "\n[" + filepath.Base(localFile) + "]"
+
+	chosenModel := a.settings.AgioLastModel
+	chosenEffort := a.settings.AgioLastEffort
+	if m, ok := a.activeAgioModel(); ok {
+		chosenModel = m.Key()
+		if chosenEffort == "" {
+			chosenEffort = m.DefaultEffort
+		}
 	}
 
 	sess := contracts.Session{
@@ -1563,19 +1723,13 @@ func (a *AppState) submitEmptyComposer() {
 		LocalFile:      localFile,
 		Platform:       platform,
 		Status:         contracts.StatusExploring,
-		StageNote:      a.tr("启动 Agent 探源", "Starting Agent"),
+		StageNote:      a.tr("启动探源", "Starting exploration"),
 		OutputLanguage: a.settings.OutputLanguage,
 		SummaryMode:    a.settings.SummaryMode,
-		Messages: []contracts.ChatMessage{
-			{
-				ID:        a.nextID("msg-user"),
-				Role:      contracts.RoleUser,
-				Content:   userDisplay,
-				CreatedAt: now,
-			},
-		},
-		CreatedAt: now,
-		UpdatedAt: now,
+		AgioModel:      chosenModel,
+		AgioEffort:     chosenEffort,
+		CreatedAt:      now,
+		UpdatedAt:      now,
 	}
 
 	a.sessions = append([]contracts.Session{sess}, a.sessions...)
@@ -1590,7 +1744,127 @@ func (a *AppState) submitEmptyComposer() {
 	_ = a.backend.SaveSession(sess)
 	a.invalidate()
 
-	a.runSendUserMessage(sess.ID, text, localFile)
+	a.dispatchSessionTurn(sess.ID, text, localFile)
+}
+
+func (a *AppState) dispatchSessionTurn(sessionID, text, localFile string) {
+	if a.findSession(sessionID) == nil {
+		return
+	}
+	if a.hasReadyAgioAgent() {
+		a.sendSessionTurnToAgio(sessionID, text, localFile)
+		return
+	}
+
+	if a.agioModel != nil && a.agioModel.State().Discovering {
+		post := a.poster()
+		backend := a.backend.Agio()
+		go func() {
+			st := awaitAgioDiscovery(backend, 1500*time.Millisecond)
+			post(func() {
+				if len(st.Models()) > 0 {
+					a.sendSessionTurnToAgio(sessionID, text, localFile)
+				} else {
+					a.runLocalFastPath(sessionID, text, localFile)
+				}
+			})
+		}()
+		return
+	}
+
+	a.runLocalFastPath(sessionID, text, localFile)
+}
+
+func (a *AppState) sendSessionTurnToAgio(sessionID, text, localFile string) {
+	sess := a.findSession(sessionID)
+	if sess == nil {
+		return
+	}
+	convID, err := a.backend.EnsureSessionConversation(*sess)
+	if err != nil {
+		a.applyEvent(UIEvent{Kind: EventError, SessionID: sessionID, Err: err.Error()})
+		return
+	}
+	prompt, files := a.backend.PrepareMediaPrompt(*sess, text, localFile)
+	a.sendToAgio(sessionID, convID, prompt, files)
+	if sess.SourceURL == "" && strings.TrimSpace(text) != "" {
+		a.asyncSuggestTitle(sessionID, text)
+	}
+}
+
+func awaitAgioDiscovery(b agio.Backend, timeout time.Duration) agio.State {
+	ready := make(chan struct{}, 1)
+	notify := func() {
+		st := b.State()
+		if len(st.Models()) > 0 || !st.Discovering {
+			select {
+			case ready <- struct{}{}:
+			default:
+			}
+		}
+	}
+	stop := b.Watch(notify)
+	defer stop()
+	notify()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ready:
+	case <-timer.C:
+	}
+	return b.State()
+}
+
+func (a *AppState) hasReadyAgioAgent() bool {
+	if a.agioModel != nil {
+		return len(a.agioModel.State().Models()) > 0
+	}
+	return len(a.backend.Agio().State().Models()) > 0
+}
+
+func (a *AppState) sendToAgio(sessionID, convID, prompt string, files []string) {
+	if st, ok := a.convStates[sessionID]; ok && st != nil {
+		st.JumpToLatest()
+	}
+	if a.agioModel != nil {
+		a.agioModel.Do(func(b agio.Backend) error {
+			return b.Send(convID, agio.Message{Text: prompt, Files: files})
+		}, func(err error) {
+			if err != nil {
+				a.applyEvent(UIEvent{Kind: EventError, SessionID: sessionID, Err: err.Error()})
+			}
+		})
+		return
+	}
+	go func() {
+		if err := a.backend.Agio().Send(convID, agio.Message{Text: prompt, Files: files}); err != nil {
+			post := a.poster()
+			post(func() {
+				a.applyEvent(UIEvent{Kind: EventError, SessionID: sessionID, Err: err.Error()})
+			})
+		}
+	}()
+}
+
+func (a *AppState) asyncSuggestTitle(sessionID, prompt string) {
+	post := a.poster()
+	uiLang := a.settings.UILanguage
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		title, err := a.backend.SuggestSessionTitle(ctx, prompt, uiLang)
+		if err != nil || strings.TrimSpace(title) == "" {
+			return
+		}
+		post(func() {
+			if cur := a.findSession(sessionID); cur != nil {
+				cur.Title = strings.TrimSpace(title)
+				_ = a.backend.SaveSession(*cur)
+				a.invalidate()
+			}
+		})
+	}()
 }
 
 func (a *AppState) submitChatComposer() {
@@ -1602,33 +1876,62 @@ func (a *AppState) submitChatComposer() {
 	if a.chatInput != nil {
 		text = strings.TrimSpace(a.chatInput.Get())
 	}
-	if text == "" {
+	var files []string
+	if a.chatAttachedFiles != nil {
+		files = slices.Clone(a.chatAttachedFiles.Get())
+	}
+	if text == "" && len(files) == 0 {
 		return
 	}
 	if a.chatInput != nil {
 		a.chatInput.Set("")
 	}
-	now := time.Now()
-	sess.Messages = append(sess.Messages, contracts.ChatMessage{
-		ID:        a.nextID("msg-user"),
-		Role:      contracts.RoleUser,
-		Content:   text,
-		CreatedAt: now,
-	})
+	if a.chatAttachedFiles != nil {
+		a.chatAttachedFiles.Set(nil)
+	}
+	if text == "" && len(files) > 0 {
+		text = a.tr("请处理附加文件：", "Process attached file: ") + filepath.Base(files[0])
+	}
 	sess.Status = contracts.StatusExploring
-	sess.UpdatedAt = now
+	sess.UpdatedAt = time.Now()
 	_ = a.backend.SaveSession(*sess)
 	a.invalidate()
 
-	a.runSendUserMessage(sess.ID, text, "")
+	if a.hasReadyAgioAgent() {
+		convID, err := a.backend.EnsureSessionConversation(*sess)
+		if err != nil {
+			a.applyEvent(UIEvent{Kind: EventError, SessionID: sess.ID, Err: err.Error()})
+			return
+		}
+		a.sendToAgio(sess.ID, convID, text, files)
+		return
+	}
+	localFile := ""
+	if len(files) > 0 {
+		localFile = files[0]
+	}
+	a.runLocalFastPath(sess.ID, text, localFile)
 }
 
 func (a *AppState) isSessionRunning(sessionID string) bool {
-	if sessionID == "" || len(a.activeRuns) == 0 {
+	if sessionID == "" {
 		return false
 	}
-	_, ok := a.activeRuns[sessionID]
-	return ok
+	if _, ok := a.activeRuns[sessionID]; ok {
+		return true
+	}
+	if convID := a.backend.SessionConvID(sessionID); convID != "" {
+		var st agio.State
+		if a.agioModel != nil {
+			st = a.agioModel.State()
+		} else {
+			st = a.backend.Agio().State()
+		}
+		if c := st.Conversation(convID); c != nil && (c.Running || c.Starting) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *AppState) isActiveSessionRunning() bool {
@@ -1663,7 +1966,7 @@ func (a *AppState) finishSessionRun(sessionID string, runID uint64) {
 	}
 }
 
-func (a *AppState) runSendUserMessage(sessionID, text, localFile string) {
+func (a *AppState) runLocalFastPath(sessionID, text, localFile string) {
 	target := a.findSession(sessionID)
 	if target == nil {
 		return
@@ -1678,7 +1981,7 @@ func (a *AppState) runSendUserMessage(sessionID, text, localFile string) {
 				a.finishSessionRun(sessionID, runID)
 			})
 		}()
-		a.backend.SendUserMessage(ctx, &sessCopy, text, localFile, func(ev UIEvent) {
+		a.backend.RunLocalFastPath(ctx, &sessCopy, text, localFile, func(ev UIEvent) {
 			post(func() {
 				cur, ok := a.activeRuns[sessionID]
 				if !ok || cur.id != runID {
@@ -1700,51 +2003,47 @@ func (a *AppState) resolveAction(actionID, chosenID string) {
 	if sig, ok := a.actionInputText[actionID]; ok && sig != nil {
 		userInput = strings.TrimSpace(sig.Get())
 	}
-	for i := range sess.Messages {
-		if act := sess.Messages[i].Action; act != nil && act.ID == actionID {
-			act.Resolved = true
-			act.ChosenID = chosenID
-			act.UserInput = userInput
-			break
-		}
+
+	resumePrompt, err := a.backend.ApplyActionChoice(sess, actionID, chosenID, userInput)
+	if err != nil {
+		a.showToast(ui.ToastError, a.tr("授权失败", "Authorization failed"), err.Error())
+		return
 	}
+	sess.PendingAction = nil
 	sess.Status = contracts.StatusExploring
+	sess.StageNote = a.tr("继续提取与整理", "Resuming extraction")
 	sess.UpdatedAt = time.Now()
 	_ = a.backend.SaveSession(*sess)
+	a.invalidate()
 
-	ctx, cancel, runID := a.startSessionRun(sessionID)
-	sessCopy := *sess
-	post := a.poster()
-	go func() {
-		defer func() {
-			cancel()
-			post(func() {
-				a.finishSessionRun(sessionID, runID)
-			})
-		}()
-		a.backend.ResolveAction(ctx, &sessCopy, actionID, chosenID, userInput, func(ev UIEvent) {
-			post(func() {
-				cur, ok := a.activeRuns[sessionID]
-				if !ok || cur.id != runID {
-					return
-				}
-				a.applyEvent(ev)
-			})
-		})
-	}()
+	if a.hasReadyAgioAgent() {
+		convID, err := a.backend.EnsureSessionConversation(*sess)
+		if err != nil {
+			a.applyEvent(UIEvent{Kind: EventError, SessionID: sessionID, Err: err.Error()})
+			return
+		}
+		a.sendToAgio(sessionID, convID, resumePrompt, nil)
+		return
+	}
+	a.runLocalFastPath(sessionID, sess.SourceURL, sess.LocalFile)
 }
 
 func (a *AppState) cancelSessionRun(sessionID string) {
 	if sessionID == "" {
 		return
 	}
-	run, ok := a.activeRuns[sessionID]
-	if !ok {
-		return
+	if run, ok := a.activeRuns[sessionID]; ok {
+		delete(a.activeRuns, sessionID)
+		if run.cancel != nil {
+			run.cancel()
+		}
 	}
-	delete(a.activeRuns, sessionID)
-	if run.cancel != nil {
-		run.cancel()
+	if convID := a.backend.SessionConvID(sessionID); convID != "" {
+		if a.agioModel != nil {
+			a.agioModel.Do(func(b agio.Backend) error { return b.Stop(convID) }, nil)
+		} else {
+			_ = a.backend.Agio().Stop(convID)
+		}
 	}
 	if sess := a.findSession(sessionID); reconcileInterruptedSession(sess, a.tr("已停止当前任务", "Stopped")) {
 		_ = a.backend.SaveSession(*sess)
@@ -1761,8 +2060,7 @@ func (a *AppState) applyEvent(ev UIEvent) {
 	if sess == nil {
 		return
 	}
-	now := time.Now()
-	sess.UpdatedAt = now
+	sess.UpdatedAt = time.Now()
 	if ev.Status != "" {
 		sess.Status = ev.Status
 	}
@@ -1777,19 +2075,10 @@ func (a *AppState) applyEvent(ev UIEvent) {
 	}
 
 	switch ev.Kind {
-	case EventToolUpdate:
-		if ev.Tool != nil {
-			msg := a.ensureAssistantMessage(sess, ev.MessageID, now)
-			upsertToolEvent(msg, *ev.Tool)
-		}
-	case EventAssistantDelta:
-		msg := a.ensureAssistantMessage(sess, ev.MessageID, now)
-		msg.Content += ev.Delta
 	case EventActionRequest:
 		if ev.Action != nil {
-			msg := a.ensureAssistantMessage(sess, ev.MessageID, now)
 			actCopy := *ev.Action
-			msg.Action = &actCopy
+			sess.PendingAction = &actCopy
 			sess.Status = contracts.StatusWaitingUser
 		}
 	case EventBundleReady:
@@ -1800,19 +2089,11 @@ func (a *AppState) applyEvent(ev UIEvent) {
 				a.readerOpen = true
 			}
 		}
-	case EventSummaryDelta:
-		if sess.Summary == nil || !sess.Summary.GeneratedAt.IsZero() {
-			sess.Summary = &contracts.SummaryResult{
-				SessionID:      sess.ID,
-				OutputLanguage: sess.OutputLanguage,
-				Mode:           sess.SummaryMode,
-			}
-		}
-		sess.Summary.SummaryMarkdown += ev.Delta
-		if sess.ID == a.activeSessionID {
-			a.readerOpen = true
-		}
 	case EventSummaryDone:
+		if ev.Bundle != nil {
+			bCopy := *ev.Bundle
+			sess.Bundle = &bCopy
+		}
 		if ev.Summary != nil {
 			sCopy := *ev.Summary
 			sess.Summary = &sCopy
@@ -1820,61 +2101,16 @@ func (a *AppState) applyEvent(ev UIEvent) {
 				a.readerOpen = true
 			}
 		}
+		sess.PendingAction = nil
 		sess.Status = contracts.StatusReady
 	case EventError:
 		sess.Status = contracts.StatusFailed
-		errText := ev.Err
-		if errText == "" {
-			errText = a.tr("执行失败", "Execution failed")
-		}
+		errText := firstNonEmptyStr(ev.Err, a.tr("执行失败", "Execution failed"))
 		sess.StageNote = errText
-		msg := a.ensureAssistantMessage(sess, ev.MessageID, now)
-		if msg.Content != "" {
-			msg.Content += "\n\n"
-		}
-		msg.Content += a.tr("错误：", "Error: ") + errText
 		a.showToast(ui.ToastError, a.tr("处理失败", "Processing failed"), errText)
-	case EventDone:
-		delete(a.activeRuns, ev.SessionID)
 	}
 
 	_ = a.backend.SaveSession(*sess)
-	a.invalidate()
-}
-
-func (a *AppState) ensureAssistantMessage(sess *contracts.Session, msgID string, now time.Time) *contracts.ChatMessage {
-	if msgID != "" {
-		for i := range sess.Messages {
-			if sess.Messages[i].ID == msgID {
-				return &sess.Messages[i]
-			}
-		}
-	} else if n := len(sess.Messages); n > 0 && sess.Messages[n-1].Role == contracts.RoleAssistant {
-		return &sess.Messages[n-1]
-	}
-	if msgID == "" {
-		msgID = a.nextID("msg-asst")
-	}
-	sess.Messages = append(sess.Messages, contracts.ChatMessage{
-		ID:        msgID,
-		Role:      contracts.RoleAssistant,
-		CreatedAt: now,
-	})
-	return &sess.Messages[len(sess.Messages)-1]
-}
-
-func upsertToolEvent(msg *contracts.ChatMessage, ev contracts.ToolEvent) {
-	for i := range msg.Tools {
-		if msg.Tools[i].ID == ev.ID {
-			msg.Tools[i] = ev
-			return
-		}
-	}
-	msg.Tools = append(msg.Tools, ev)
-}
-
-func (a *AppState) toggleToolExpanded(toolID string) {
-	a.expandedTools[toolID] = !a.expandedTools[toolID]
 	a.invalidate()
 }
 
@@ -2006,8 +2242,17 @@ func (a *AppState) openSessionArtifactDir(id string) {
 
 func (a *AppState) focusSearch() {
 	if a.isReaderVisible() && a.readerTab == "transcript" && a.transcriptSearchRef != nil {
+		if st := a.convStates[a.activeSessionID]; st != nil && st.SearchOpen() {
+			st.CloseSearch()
+		}
 		a.transcriptSearchRef.Focus()
 		return
+	}
+	if a.activeSessionID != "" {
+		if st := a.convStates[a.activeSessionID]; st != nil {
+			st.OpenSearch()
+			return
+		}
 	}
 	if a.sidebarCollapsed {
 		a.setSidebarOpen(true)
@@ -2040,6 +2285,12 @@ func (a *AppState) handleEscapeKey() {
 	if a.showingSettings {
 		a.closeSettings()
 		return
+	}
+	if a.activeSessionID != "" {
+		if st := a.convStates[a.activeSessionID]; st != nil && st.SearchOpen() {
+			st.CloseSearch()
+			return
+		}
 	}
 	if a.sidebarSearchRef != nil && a.sidebarSearchRef.HoldsFocus() && a.sidebarQuery != nil && a.sidebarQuery.Get() != "" {
 		a.sidebarQuery.Set("")

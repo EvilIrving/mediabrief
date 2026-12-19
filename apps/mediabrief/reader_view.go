@@ -19,8 +19,6 @@ func (a *AppState) revealFolderLabel(cx *core.Scope) string {
 	return a.tr("打开目录", "Open Folder")
 }
 
-// readerPane renders S03 (Split Chat + Streaming Summary) & S04 (Transcript & Artifacts)
-// as a flush split pane under the unified 48pt workspace toolbar.
 func (a *AppState) readerPane(cx *core.Scope) core.Node {
 	colors := themeOf(cx)
 
@@ -64,14 +62,16 @@ func (a *AppState) readerSummaryTab(cx *core.Scope, colors ThemeTokens) core.Nod
 		if sess == nil {
 			return "none"
 		}
-		mdLen := 0
-		model := ""
+		md := ""
 		if sess.Summary != nil {
-			mdLen = len(sess.Summary.SummaryMarkdown)
-			model = sess.Summary.Model
+			md = sess.Summary.SummaryMarkdown
+		}
+		glosCount := 0
+		if sess.Bundle != nil {
+			glosCount = len(sess.Bundle.Glossary)
 		}
 		running := a.isSessionRunning(sess.ID)
-		return fmt.Sprintf("%s|%s|%v|%d|%s|%s", sess.ID, sess.Status, running, mdLen, model, a.settings.UILanguage)
+		return fmt.Sprintf("%s|%s|%v|%d|%d|%s|%s", sess.ID, sess.Status, running, len(md), glosCount, a.settings.Theme, a.settings.UILanguage)
 	}, func(cx *core.Scope) core.Node {
 		sess := a.activeSession()
 		if sess == nil {
@@ -94,7 +94,7 @@ func (a *AppState) readerSummaryTab(cx *core.Scope, colors ThemeTokens) core.Nod
 				},
 				Children: []core.Node{
 					ui.Spinner{Size: 14},
-					bodyText(a.tr("正在流式生成结构化摘要…", "Streaming structured summary…"), 12, ui.Medium, colors.AccentText),
+					bodyText(a.tr("正在校对专有名词并生成结构化摘要…", "Proofreading terms & generating summary…"), 12, ui.Medium, colors.AccentText),
 				},
 			})
 		}
@@ -112,6 +112,10 @@ func (a *AppState) readerSummaryTab(cx *core.Scope, colors ThemeTokens) core.Nod
 			})
 		} else {
 			children = append(children, renderMarkdownBlocks(colors, md)...)
+		}
+
+		if sess.Bundle != nil && len(sess.Bundle.Glossary) > 0 {
+			children = append(children, a.readerGlossaryCard(colors, sess.Bundle.Glossary))
 		}
 
 		readingColumn := core.View{
@@ -132,6 +136,59 @@ func (a *AppState) readerSummaryTab(cx *core.Scope, colors ThemeTokens) core.Nod
 			Children:     []core.Node{readingColumn},
 		}
 	})
+}
+
+func (a *AppState) readerGlossaryCard(colors ThemeTokens, glossary []contracts.GlossaryEntry) core.Node {
+	var rows []core.Node
+	for _, g := range glossary {
+		head := g.Canonical
+		if g.Term != "" && g.Term != g.Canonical {
+			head = g.Canonical + "  ←  " + g.Term
+		}
+		var sub []string
+		if g.Translation != "" {
+			sub = append(sub, g.Translation)
+		}
+		if g.Note != "" {
+			sub = append(sub, g.Note)
+		}
+		if g.ReferenceURL != "" {
+			sub = append(sub, g.ReferenceURL)
+		}
+		itemChildren := []core.Node{
+			bodyText(head, 12.5, ui.Semibold, colors.Text),
+		}
+		if len(sub) > 0 {
+			itemChildren = append(itemChildren, bodyText(strings.Join(sub, " · "), 11.5, ui.Regular, colors.TextMuted))
+		}
+		rows = append(rows, core.View{
+			Style:    core.Style{Gap: 2, Padding: core.Edges{Top: 4, Bottom: 4}},
+			Children: itemChildren,
+		})
+	}
+	return core.View{
+		TestID:     "reader-glossary-card",
+		Selectable: true,
+		Style: core.Style{
+			Margin:       core.Edges{Top: 12},
+			Padding:      core.All(14),
+			Gap:          6,
+			CornerRadius: radiusCard,
+			BorderWidth:  1,
+		},
+		StyleFunc: func() core.Style {
+			return core.Style{Background: colors.Surface2(), BorderColor: colors.Border()}
+		},
+		Children: append([]core.Node{
+			core.View{
+				Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 6},
+				Children: []core.Node{
+					ui.Icon(lucide.BookCheck, 13.5, colors.AccentText),
+					bodyText(a.tr("联网考证术语表", "Verified Glossary"), 12.5, ui.Semibold, colors.AccentText),
+				},
+			},
+		}, rows...),
+	}
 }
 
 func parseOrderedListItem(line string) (string, string, bool) {
@@ -275,7 +332,6 @@ func renderMarkdownBlocks(colors ThemeTokens, md string) []core.Node {
 }
 
 func (a *AppState) readerTranscriptTab(cx *core.Scope, colors ThemeTokens) core.Node {
-	// Search bar stays mounted outside the reactive list so typing never loses focus.
 	searchBar := core.View{
 		Style: core.Style{
 			Padding:    core.Symmetric(8, 16),

@@ -2,16 +2,18 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
+	"github.com/EvilIrving/mediabrief/internal/contracts"
+	"github.com/EvilIrving/mediabrief/internal/search"
+	agio "github.com/nsgo-dev/nsgo-agio"
+	"github.com/nsgo-dev/nsgo-agio/agent"
+	"github.com/nsgo-dev/nsgo-agio/chatview"
 	"github.com/nsgo-dev/nsgo/base"
 	"github.com/nsgo-dev/nsgo/core"
 	"github.com/nsgo-dev/nsgo/icons/lucide"
 	"github.com/nsgo-dev/nsgo/ui"
-
-	"github.com/EvilIrving/mediabrief/internal/contracts"
-	"github.com/EvilIrving/mediabrief/internal/llm"
-	"github.com/EvilIrving/mediabrief/internal/search"
 )
 
 func (a *AppState) settingsDialog(cx *core.Scope) core.Node {
@@ -147,80 +149,224 @@ func (a *AppState) settingsTextInput(testID, label, placeholder string, sig *cor
 	}
 }
 
-func formatTokenCount(n int) string {
-	switch {
-	case n <= 0:
-		return ""
-	case n >= 1048576 && n%1048576 == 0:
-		return fmt.Sprintf("%dM", n/1048576)
-	case n >= 1000000:
-		if n%1000000 == 0 {
-			return fmt.Sprintf("%dM", n/1000000)
-		}
-		return strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.2f", float64(n)/1000000.0), "0"), ".") + "M"
-	case n >= 1000 && n%1000 == 0:
-		return fmt.Sprintf("%dK", n/1000)
-	case n >= 1024 && n%1024 == 0:
-		return fmt.Sprintf("%dK", n/1024)
-	case n >= 1000:
-		return fmt.Sprintf("%dK", n/1000)
-	default:
-		return fmt.Sprintf("%d", n)
-	}
-}
-
 func (a *AppState) settingsModelCategory(cx *core.Scope, colors ThemeTokens) ui.SettingsCategory {
+	localCLIsContent := region(cx, func() string {
+		a.track()
+		if a.agioModel == nil {
+			return "no-agio|" + a.settings.UILanguage
+		}
+		st := a.agioModel.State()
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "%v|%s|%v|", st.Discovering, a.settings.UILanguage, a.settings.AgioDisabledAgents)
+		for _, t := range st.Tools {
+			if t.Tool == agent.Builtin {
+				continue
+			}
+			fmt.Fprintf(&sb, "%s:%v:%s:%s:%d;", t.Tool, t.Disabled, t.Version, t.Err, len(t.Catalog.Models))
+		}
+		return sb.String()
+	}, func(cx *core.Scope) core.Node {
+		if a.agioModel == nil {
+			return nil
+		}
+		st := a.agioModel.State()
+		var installedIdx, otherIdx []int
+		for idx, t := range st.Tools {
+			if t.Tool == agent.Builtin {
+				continue
+			}
+			if t.Path != "" || len(t.Catalog.Models) > 0 {
+				installedIdx = append(installedIdx, idx)
+			} else {
+				otherIdx = append(otherIdx, idx)
+			}
+		}
+		orderedIdx := append(installedIdx, otherIdx...)
+
+		var rows []core.Node
+		for _, idx := range orderedIdx {
+			t := st.Tools[idx]
+			toolID := t.Tool
+			enabled := !slices.Contains(a.settings.AgioDisabledAgents, string(toolID)) && !t.Disabled
+			ready := t.Ready()
+			installed := t.Path != "" || len(t.Catalog.Models) > 0
+			lowerErr := strings.ToLower(t.Err)
+			missingBin := !installed && (t.Err == "" || strings.Contains(lowerErr, "not found"))
+
+			statusText := a.tr("未安装", "Not installed")
+			statusColor := colors.TextDim
+			if st.Discovering && !installed && t.Err == "" {
+				statusText = a.tr("扫描中…", "Scanning…")
+			} else if missingBin {
+				statusText = a.tr("未安装", "Not installed")
+			} else if !enabled {
+				statusText = a.tr("已停用", "Disabled")
+			} else if ready {
+				statusText = a.tr("已就绪", "Ready")
+				statusColor = colors.Success
+			} else if t.Err != "" {
+				statusText = t.Err
+				statusColor = colors.Error
+			}
+
+			title := toolID.Name()
+			if t.Version != "" {
+				title += "  " + t.Version
+			}
+
+			var subRow core.Node
+			if ready {
+				subChildren := []core.Node{
+					bodyText(statusText, 11.5, ui.Regular, statusColor),
+					bodyText("·", 11.5, ui.Regular, colors.TextDim),
+					a.agioCLIModelsPopover(cx, colors, toolID),
+				}
+				if t.Path != "" {
+					subChildren = append(subChildren,
+						bodyText("·", 11.5, ui.Regular, colors.TextDim),
+						core.Text{
+							Content:  t.Path,
+							MaxLines: 1,
+							Style:    core.Style{FontSize: 11.5, FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)},
+							StyleFunc: func() core.Style {
+								return core.Style{Color: colors.TextMuted()}
+							},
+						},
+					)
+				}
+				subRow = core.View{
+					Style:    core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 5, MinWidth: core.Pt(0)},
+					Children: subChildren,
+				}
+			} else {
+				subRow = core.Text{
+					Content:  statusText,
+					MaxLines: 1,
+					Style:    core.Style{FontSize: 11.5},
+					StyleFunc: func() core.Style {
+						return core.Style{Color: statusColor()}
+					},
+				}
+			}
+
+			rowIdx := len(rows)
+			rows = append(rows, core.View{
+				TestID: "agio-cli-row-" + string(toolID),
+				Style: core.Style{
+					Direction:      core.Row,
+					AlignItems:     core.AlignCenter,
+					JustifyContent: core.JustifySpaceBetween,
+					Gap:            12,
+					Padding:        core.Symmetric(7, 2),
+					Borders: func() core.Edges {
+						if rowIdx > 0 {
+							return core.Edges{Top: 1}
+						}
+						return core.Edges{}
+					}(),
+				},
+				StyleFunc: func() core.Style {
+					return core.Style{BorderColor: colors.Border()}
+				},
+				Children: []core.Node{
+					core.View{
+						Style: core.Style{
+							Direction:  core.Row,
+							AlignItems: core.AlignCenter,
+							Gap:        10,
+							FlexGrow:   1,
+							FlexShrink: core.Shrink(1),
+							MinWidth:   core.Pt(0),
+						},
+						Children: []core.Node{
+							ui.Icon(chatview.ToolIcon(cx, toolID), 16, func() core.Color {
+								if missingBin {
+									return colors.TextDim()
+								}
+								return colors.Text()
+							}),
+							core.View{
+								Style: core.Style{Gap: 2, FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)},
+								Children: []core.Node{
+									bodyText(title, 13, ui.Medium, func() core.Color {
+										if missingBin {
+											return colors.TextMuted()
+										}
+										return colors.Text()
+									}),
+									subRow,
+								},
+							},
+						},
+					},
+					ui.Switch{
+						TestID:   "agio-cli-switch-" + string(toolID),
+						Label:    title,
+						Disabled: func() bool { return missingBin },
+						Checked:  func() bool { return !missingBin && enabled },
+						OnChange: func(on bool) {
+							if missingBin {
+								return
+							}
+							a.toggleAgioTool(toolID, on)
+						},
+					},
+				},
+			})
+		}
+
+		headerRow := core.View{
+			Style: core.Style{
+				Direction:      core.Row,
+				AlignItems:     core.AlignCenter,
+				JustifyContent: core.JustifySpaceBetween,
+				Gap:            10,
+				Padding:        core.Edges{Bottom: 6},
+			},
+			Children: []core.Node{
+				bodyText(
+					a.tr("自动检测本机已登录的 Coding Agent CLI，无需重复粘贴 API Key", "Reuse signed-in local Coding Agent CLIs with zero API key configuration"),
+					12,
+					ui.Regular,
+					colors.TextMuted,
+				),
+				ui.Button{
+					TestID:  "settings-refresh-agents-btn",
+					Text:    a.tr("重新扫描", "Rescan"),
+					Icon:    lucide.RefreshCw,
+					Size:    ui.SizeSmall,
+					Variant: ui.ButtonSecondary,
+					Busy:    func() bool { return st.Discovering },
+					OnPress: func() {
+						a.agioModel.Do(func(b agio.Backend) error { b.Discover(); return nil }, nil)
+					},
+				},
+			},
+		}
+
+		return core.View{
+			TestID:   "settings-agio-cli-list",
+			Style:    core.Style{Width: core.Pct(100), Gap: 4},
+			Children: append([]core.Node{headerRow}, rows...),
+		}
+	})
+
 	providerSelectors := region(cx, func() string {
 		a.track()
 		return fmt.Sprintf("%s|%s", a.activeProviderPreset(), a.settings.UILanguage)
 	}, func(cx *core.Scope) core.Node {
 		activePreset := a.activeProviderPreset()
-
-		var cnChips []core.Node
-		for _, p := range llm.ProvidersByRegion("cn") {
+		var chips []core.Node
+		for _, p := range contracts.BuiltinProviderPresets() {
 			pID := p.ID
 			label := a.tr(p.NameZH, p.NameEN)
-			cnChips = append(cnChips, a.settingsChoiceChip(colors, "provider-preset-"+pID, label, activePreset == pID, func() {
+			chips = append(chips, a.settingsChoiceChip(colors, "provider-preset-"+pID, label, activePreset == pID, func() {
 				a.applyProviderPreset(pID)
 			}))
 		}
-
-		var globalChips []core.Node
-		for _, p := range llm.ProvidersByRegion("global") {
-			pID := p.ID
-			label := a.tr(p.NameZH, p.NameEN)
-			globalChips = append(globalChips, a.settingsChoiceChip(colors, "provider-preset-"+pID, label, activePreset == pID, func() {
-				a.applyProviderPreset(pID)
-			}))
-		}
-		globalChips = append(globalChips, a.settingsChoiceChip(colors, "provider-preset-custom", a.tr("自定义", "Custom"), activePreset == "custom", func() {
-			a.applyProviderPreset("custom")
-		}))
-
 		return core.View{
-			Style: core.Style{Gap: 12, Width: core.Pct(100)},
-			Children: []core.Node{
-				core.View{
-					Style: core.Style{Gap: 6, Width: core.Pct(100)},
-					Children: []core.Node{
-						bodyText(a.tr("国内流行厂家", "Domestic Providers"), 12, ui.Medium, colors.TextMuted),
-						core.View{
-							Style:    core.Style{Direction: core.Row, Wrap: core.Wrap, Gap: 8},
-							Children: cnChips,
-						},
-					},
-				},
-				core.View{
-					Style: core.Style{Gap: 6, Width: core.Pct(100)},
-					Children: []core.Node{
-						bodyText(a.tr("国外流行厂家", "Global Providers"), 12, ui.Medium, colors.TextMuted),
-						core.View{
-							Style:    core.Style{Direction: core.Row, Wrap: core.Wrap, Gap: 8},
-							Children: globalChips,
-						},
-					},
-				},
-			},
+			Style:    core.Style{Direction: core.Row, Wrap: core.Wrap, Gap: 8, Width: core.Pct(100)},
+			Children: chips,
 		}
 	})
 
@@ -234,21 +380,17 @@ func (a *AppState) settingsModelCategory(cx *core.Scope, colors ThemeTokens) ui.
 				TestID:  "llm-protocol-tabs",
 				Variant: ui.TabsSegmented,
 				Size:    ui.SizeSmall,
-				Label:   a.tr("API 协议", "API Protocol"),
+				Label:   a.tr("接口协议", "Wire Protocol"),
 				Value: func() string {
 					a.track()
-					if a.draftSettings.LLMProtocol == "" {
-						return "openai"
-					}
-					return a.draftSettings.LLMProtocol
+					return firstNonEmptyStr(a.draftSettings.LLMProtocol, "gateway")
 				},
-				OnChange: func(v string) {
-					a.setLLMProtocol(v)
-				},
+				OnChange: a.setLLMProtocol,
 				Options: []ui.Option[string]{
-					{Value: "openai", Label: a.tr("OpenAI 兼容", "OpenAI Compatible"), TestID: "protocol-openai"},
+					{Value: "gateway", Label: a.tr("自动分流", "Auto Gateway"), TestID: "protocol-gateway"},
+					{Value: "openai-chat", Label: "OpenAI Chat", TestID: "protocol-openai-chat"},
+					{Value: "openai-responses", Label: "Responses", TestID: "protocol-openai-responses"},
 					{Value: "anthropic", Label: "Anthropic", TestID: "protocol-anthropic"},
-					{Value: "gemini", Label: "Google Gemini", TestID: "protocol-gemini"},
 				},
 			}
 			return core.View{
@@ -260,15 +402,15 @@ func (a *AppState) settingsModelCategory(cx *core.Scope, colors ThemeTokens) ui.
 					Wrap:           core.Wrap,
 					Gap:            12,
 					Width:          core.Pct(100),
-					Padding:        core.Edges{Top: 14},
-					Margin:         core.Edges{Top: 14},
+					Padding:        core.Edges{Top: 12},
+					Margin:         core.Edges{Top: 12},
 					Borders:        core.Edges{Top: 1},
 				},
 				StyleFunc: func() core.Style {
 					return core.Style{BorderColor: colors.Border()}
 				},
 				Children: []core.Node{
-					bodyText(a.tr("API 协议", "API Protocol"), 13, ui.Regular, colors.Text),
+					bodyText(a.tr("接口协议", "Wire Protocol"), 13, ui.Regular, colors.Text),
 					protocolTabs,
 				},
 			}
@@ -276,27 +418,23 @@ func (a *AppState) settingsModelCategory(cx *core.Scope, colors ThemeTokens) ui.
 	}
 
 	providerContent := core.View{
-		Style: core.Style{Width: core.Pct(100)},
-		Children: []core.Node{
-			providerSelectors,
-			protocolRow,
-		},
+		Style:    core.Style{Width: core.Pct(100)},
+		Children: []core.Node{providerSelectors, protocolRow},
 	}
 
 	modelChipsRow := region(cx, func() string {
 		a.track()
 		cacheKey := a.draftModelsCacheKey()
-		curModel := a.currentDraftModel()
-		return fmt.Sprintf("%s|%s|%d|%s", cacheKey, curModel, len(a.discoveredModels[cacheKey]), a.settings.UILanguage)
+		return fmt.Sprintf("%s|%s|%d|%s", cacheKey, a.currentDraftModel(), len(a.discoveredModels[cacheKey]), a.settings.UILanguage)
 	}, func(cx *core.Scope) core.Node {
 		models, fromOnline := a.availableDraftModels()
 		if len(models) == 0 {
 			return nil
 		}
 		curModel := a.currentDraftModel()
-		sectionLabel := a.tr("最新代际模型", "Latest Generation Models")
+		sectionLabel := a.tr("近一年最新模型", "Latest Models (Past Year)")
 		if fromOnline {
-			sectionLabel = a.tr("最新代际模型（在线获取）", "Latest Generation Models (Online)")
+			sectionLabel = a.tr("近一年最新模型（在线获取）", "Latest Models (Online)")
 		}
 		var chips []core.Node
 		for _, m := range models {
@@ -307,11 +445,7 @@ func (a *AppState) settingsModelCategory(cx *core.Scope, colors ThemeTokens) ui.
 		}
 		return core.View{
 			TestID: "settings-llm-models-section",
-			Style: core.Style{
-				Gap:     6,
-				Width:   core.Pct(100),
-				Padding: core.Edges{Top: 12},
-			},
+			Style:  core.Style{Gap: 6, Width: core.Pct(100), Padding: core.Edges{Top: 10}},
 			Children: []core.Node{
 				bodyText(sectionLabel, 12, ui.Medium, colors.TextMuted),
 				core.View{
@@ -322,85 +456,35 @@ func (a *AppState) settingsModelCategory(cx *core.Scope, colors ThemeTokens) ui.
 		}
 	})
 
-	modelMetaAndEffortRow := region(cx, func() string {
+	effortRow := region(cx, func() string {
 		a.track()
-		cacheKey := a.draftModelsCacheKey()
-		return a.activeProviderPreset() + "|" +
-			a.currentDraftModel() + "|" +
-			a.draftSettings.LLMReasoningEffort + "|" +
-			fmt.Sprintf("%d", len(a.discoveredModels[cacheKey])) + "|" +
-			a.settings.UILanguage
+		return a.draftSettings.LLMReasoningEffort + "|" + a.settings.UILanguage
 	}, func(cx *core.Scope) core.Node {
-		info, ok := a.currentDraftModelInfo()
-		if !ok {
-			return nil
+		curEffort := strings.TrimSpace(a.draftSettings.LLMReasoningEffort)
+		levels := []struct{ id, label string }{
+			{"", a.tr("默认", "Default")},
+			{"low", "low"},
+			{"medium", "medium"},
+			{"high", "high"},
 		}
-		var parts []string
-		if info.ContextWindow > 0 {
-			parts = append(parts, a.tr("上下文 ", "")+formatTokenCount(info.ContextWindow)+a.tr("", " context"))
-		}
-		if info.MaxOutputTokens > 0 {
-			parts = append(parts, a.tr("最大输出 ", "")+formatTokenCount(info.MaxOutputTokens)+a.tr("", " max output"))
-		}
-		if info.Reasoning {
-			parts = append(parts, a.tr("支持思考", "Reasoning"))
-		}
-		if info.ToolCall {
-			parts = append(parts, a.tr("工具调用", "Tool use"))
-		}
-
-		var children []core.Node
-		if len(parts) > 0 {
-			children = append(children, core.View{
-				TestID: "settings-llm-model-meta",
-				Style:  core.Style{Padding: core.Edges{Top: 10}, Width: core.Pct(100)},
-				Children: []core.Node{
-					bodyText(strings.Join(parts, " · "), 11.5, ui.Regular, colors.TextMuted),
-				},
-			})
-		}
-		if info.Reasoning && len(info.ReasoningEfforts) > 0 {
-			curEffort := strings.TrimSpace(a.draftSettings.LLMReasoningEffort)
-			effortChips := make([]core.Node, 0, len(info.ReasoningEfforts)+1)
-			effortChips = append(effortChips, a.settingsChoiceChip(
-				colors,
-				"llm-effort-auto",
-				a.tr("默认", "Default"),
-				curEffort == "",
-				func() { a.setLLMReasoningEffort("") },
-			))
-			for _, eff := range info.ReasoningEfforts {
-				level := eff
-				effortChips = append(effortChips, a.settingsChoiceChip(
-					colors,
-					"llm-effort-"+level,
-					level,
-					strings.EqualFold(curEffort, level),
-					func() { a.setLLMReasoningEffort(level) },
-				))
-			}
-			children = append(children, core.View{
-				TestID: "settings-llm-effort-row",
-				Style: core.Style{
-					Padding: core.Edges{Top: 10},
-					Gap:     6,
-					Width:   core.Pct(100),
-				},
-				Children: []core.Node{
-					bodyText(a.tr("思考强度", "Reasoning Effort"), 12, ui.Medium, colors.TextMuted),
-					core.View{
-						Style:    core.Style{Direction: core.Row, Wrap: core.Wrap, Gap: 8},
-						Children: effortChips,
-					},
-				},
-			})
-		}
-		if len(children) == 0 {
-			return nil
+		var chips []core.Node
+		for _, lv := range levels {
+			id := lv.id
+			tid := "llm-effort-" + firstNonEmptyStr(id, "auto")
+			chips = append(chips, a.settingsChoiceChip(colors, tid, lv.label, strings.EqualFold(curEffort, id), func() {
+				a.setLLMReasoningEffort(id)
+			}))
 		}
 		return core.View{
-			Style:    core.Style{Width: core.Pct(100)},
-			Children: children,
+			TestID: "settings-llm-effort-row",
+			Style:  core.Style{Padding: core.Edges{Top: 10}, Gap: 6, Width: core.Pct(100)},
+			Children: []core.Node{
+				bodyText(a.tr("默认推理强度", "Default Reasoning Effort"), 12, ui.Medium, colors.TextMuted),
+				core.View{
+					Style:    core.Style{Direction: core.Row, Wrap: core.Wrap, Gap: 8},
+					Children: chips,
+				},
+			},
 		}
 	})
 
@@ -418,11 +502,11 @@ func (a *AppState) settingsModelCategory(cx *core.Scope, colors ThemeTokens) ui.
 				},
 				Children: []core.Node{
 					bodyText(a.tr("模型名称", "Model"), 13, ui.Regular, colors.Text),
-					a.settingsTextInput("settings-model", a.tr("模型名称", "Model"), "gpt-6.1-sol", a.draftModel, false, true, 276),
+					a.settingsTextInput("settings-model", a.tr("模型名称", "Model"), "deepseek-flash", a.draftModel, false, true, 276),
 				},
 			},
 			modelChipsRow,
-			modelMetaAndEffortRow,
+			effortRow,
 		},
 	}
 
@@ -472,7 +556,7 @@ func (a *AppState) settingsModelCategory(cx *core.Scope, colors ThemeTokens) ui.
 			Children: []core.Node{
 				ui.Button{
 					TestID:    "settings-fetch-models-btn",
-					Text:      a.tr("在线获取最新模型", "Fetch Latest Models"),
+					Text:      a.tr("获取模型列表", "Fetch Models"),
 					BusyLabel: a.tr("查询中…", "Fetching…"),
 					Icon:      lucide.RefreshCw,
 					Variant:   ui.ButtonSecondary,
@@ -527,53 +611,220 @@ func (a *AppState) settingsModelCategory(cx *core.Scope, colors ThemeTokens) ui.
 
 	return ui.SettingsCategory{
 		ID:    "model",
-		Title: a.tr("模型服务", "Models"),
-		Icon:  lucide.SlidersHorizontal,
+		Title: a.tr("Agent 与模型", "Agents & Models"),
+		Icon:  lucide.Bot,
 		Groups: []ui.SettingsGroup{
 			{
-				ID:    "provider",
-				Title: a.tr("服务与协议", "Provider"),
+				ID:    "agio-clis",
+				Title: a.tr("本机 Coding Agent CLI", "Local Coding Agent CLIs"),
 				Items: []ui.SettingsItem{
 					{
-						ID:    "preset",
-						Title: a.tr("服务预设", "Provider"),
-						Keywords: []string{
-							"provider", "preset", "deepseek", "qwen", "通义千问", "doubao", "豆包", "zhipu", "智谱", "glm",
-							"kimi", "moonshot", "minimax", "openai", "anthropic", "claude", "gemini", "google",
-							"xai", "grok", "mistral", "custom", "protocol", "api", "协议", "服务预设", "国内", "国外", "自定义", "模型",
-						},
-						Content: providerContent,
+						ID:       "local-clis",
+						Title:    a.tr("已安装 Agent", "Installed Agents"),
+						Keywords: []string{"agio", "agent", "cli", "claude", "codex", "pi", "opencode", "grok", "antigravity", "codebuddy", "kiro", "本机"},
+						Content:  localCLIsContent,
 					},
 				},
 			},
 			{
-				ID:    "credentials",
-				Title: a.tr("接口配置", "Credentials"),
+				ID:    "builtin-service",
+				Title: a.tr("内置 API 模型（免安装外部 CLI）", "Built-in API Models (No CLI Required)"),
 				Items: []ui.SettingsItem{
+					{
+						ID:       "preset",
+						Title:    a.tr("服务预设", "Provider"),
+						Keywords: []string{"provider", "preset", "deepseek", "openai", "anthropic", "claude", "gemini", "custom", "gateway", "内置", "服务"},
+						Content:  providerContent,
+					},
 					{
 						ID:       "base-url",
 						Title:    "Base URL",
 						Keywords: []string{"base", "url", "endpoint", "host", "api", "接口", "地址"},
-						Control:  a.settingsTextInput("settings-base-url", "Base URL", "https://api.openai.com/v1", a.draftBaseURL, false, true, 276),
+						Control:  a.settingsTextInput("settings-base-url", "Base URL", "https://api.deepseek.com", a.draftBaseURL, false, true, 276),
 					},
 					{
 						ID:       "api-key",
 						Title:    "API Key",
-						Keywords: []string{"api", "key", "token", "secret", "password", "密钥", "认证"},
+						Keywords: []string{"api", "key", "token", "secret", "密钥", "认证"},
 						Control:  a.settingsTextInput("settings-api-key", "API Key", "sk-...", a.draftAPIKey, true, true, 276),
 					},
 					{
 						ID:       "model-name",
 						Title:    a.tr("模型名称", "Model"),
-						Keywords: []string{"model", "llm", "gpt", "claude", "deepseek", "gemini", "qwen", "glm", "kimi", "minimax", "grok", "mistral", "effort", "thinking", "reasoning", "最新", "模型", "思考", "推理", "上下文"},
+						Keywords: []string{"model", "llm", "gpt", "claude", "deepseek", "gemini", "effort", "reasoning", "模型", "推理"},
 						Content:  modelFieldContent,
 					},
 					{
 						ID:       "test-connection",
 						Title:    a.tr("测试连接", "Test Connection"),
-						Keywords: []string{"test", "connection", "verify", "ping", "fetch", "models", "online", "latest", "测试", "连接", "在线", "获取"},
+						Keywords: []string{"test", "connection", "verify", "ping", "fetch", "models", "测试", "连接", "获取"},
 						Content:  testConnectionContent,
 					},
+				},
+			},
+		},
+	}
+}
+
+func (a *AppState) agioCLIModelsPopover(cx *core.Scope, colors ThemeTokens, toolID agent.Tool) core.Node {
+	open := core.NewSignal(cx, false)
+	lookupTool := func() agio.Tool {
+		if a.agioModel == nil {
+			return agio.Tool{Tool: toolID}
+		}
+		for _, t := range a.agioModel.State().Tools {
+			if t.Tool == toolID {
+				return t
+			}
+		}
+		return agio.Tool{Tool: toolID}
+	}
+
+	enabledCount := func(t agio.Tool) int {
+		on := 0
+		for _, mo := range t.Catalog.Models {
+			if !slices.Contains(t.DisabledModels, mo.ID) {
+				on++
+			}
+		}
+		return on
+	}
+
+	triggerText := func() string {
+		t := lookupTool()
+		total := len(t.Catalog.Models)
+		on := enabledCount(t)
+		if on == total {
+			return fmt.Sprintf(a.tr("%d 个模型", "%d models"), total)
+		}
+		return fmt.Sprintf(a.tr("%d/%d 个模型", "%d/%d models"), on, total)
+	}
+
+	setAll := func(on bool) {
+		t := core.Untracked(cx, lookupTool)
+		keys := make([]string, 0, len(t.Catalog.Models))
+		for _, mo := range t.Catalog.Models {
+			keys = append(keys, mo.Key())
+		}
+		a.toggleAgioModels(keys, on)
+	}
+
+	return base.Popover{
+		TestID:       "agio-cli-models-" + string(toolID),
+		Label:        toolID.Name(),
+		Open:         open.Get,
+		OnOpenChange: func(v bool, _ base.Reason) { open.Set(v) },
+		Placement:    core.PlaceBottom,
+		Align:        core.AlignStart,
+		Offset:       4,
+		Margin:       8,
+		Trigger: core.Text{
+			ContentFunc: triggerText,
+			MaxLines:    1,
+			Style:       core.Style{FontSize: 11.5, FontWeight: ui.Medium, FlexShrink: core.NoShrink},
+			StyleFunc: func() core.Style {
+				return core.Style{Color: colors.Accent()}
+			},
+		},
+		PopupStyle: core.Style{Width: core.Pt(380), MaxWidth: core.Pct(100), Gap: 0},
+		PopupStyleFunc: func() core.Style {
+			return ui.FinOf(cx).Menu().Over(core.Style{
+				CornerRadius: 10,
+				BorderWidth:  1,
+				BorderColor:  colors.Border(),
+				Color:        colors.Text(),
+			})
+		},
+		Children: []core.Node{
+			core.View{
+				Style: core.Style{
+					Direction:      core.Row,
+					AlignItems:     core.AlignCenter,
+					JustifyContent: core.JustifySpaceBetween,
+					Padding:        core.Symmetric(8, 10),
+					Gap:            8,
+					Borders:        core.Edges{Bottom: 1},
+				},
+				StyleFunc: func() core.Style {
+					return core.Style{BorderColor: colors.Border()}
+				},
+				Children: []core.Node{
+					bodyText(a.tr("近一年每家最新 ≤3 个模型", "Past year · ≤3 newest per vendor"), 11.5, ui.Medium, colors.TextMuted),
+					core.View{
+						Style: core.Style{Direction: core.Row, Gap: 6},
+						Children: []core.Node{
+							ui.Button{
+								TestID:   "agio-cli-select-all-" + string(toolID),
+								Text:     a.tr("全选", "All"),
+								Size:     ui.SizeSmall,
+								Variant:  ui.ButtonSecondary,
+								Disabled: func() bool { t := lookupTool(); return enabledCount(t) == len(t.Catalog.Models) },
+								OnPress:  func() { setAll(true) },
+							},
+							ui.Button{
+								TestID:   "agio-cli-select-none-" + string(toolID),
+								Text:     a.tr("清空", "None"),
+								Size:     ui.SizeSmall,
+								Variant:  ui.ButtonSecondary,
+								Disabled: func() bool { return enabledCount(lookupTool()) == 0 },
+								OnPress:  func() { setAll(false) },
+							},
+						},
+					},
+				},
+			},
+			core.Scroll{
+				Style: core.Style{MaxHeight: core.Pt(320)},
+				Children: []core.Node{
+					core.Dynamic(func(cx *core.Scope) core.Node {
+						t := lookupTool()
+						var rows []core.Node
+						group := ""
+						for i, mo := range t.Catalog.Models {
+							if heading := strings.TrimSpace(mo.Provider); heading != "" && (i == 0 || heading != group) {
+								rows = append(rows, core.View{
+									Style: core.Style{Padding: core.Edges{Top: 8, Right: 8, Bottom: 2, Left: 8}},
+									Children: []core.Node{
+										bodyText(heading, 11, ui.Medium, colors.TextMuted),
+									},
+								})
+								group = heading
+							}
+							modelItem := mo
+							modelKey := modelItem.Key()
+							ctxBadge := formatContextWindow(modelItem.ContextWindow)
+							rowChildren := []core.Node{
+								ui.Checkbox{
+									TestID: "agio-model-check-" + modelKey,
+									Text:   modelItem.Name,
+									Style:  core.Style{FlexGrow: 1, FlexShrink: core.Shrink(1), MinWidth: core.Pt(0)},
+									Checked: func() bool {
+										return !slices.Contains(lookupTool().DisabledModels, modelItem.ID)
+									},
+									OnChange: func(on bool) {
+										a.toggleAgioModels([]string{modelKey}, on)
+									},
+								},
+							}
+							if ctxBadge != "" {
+								rowChildren = append(rowChildren, monoText(ctxBadge, 11, ui.Regular, colors.TextDim))
+							}
+							rows = append(rows, core.View{
+								Style: core.Style{
+									Direction:      core.Row,
+									AlignItems:     core.AlignCenter,
+									JustifyContent: core.JustifySpaceBetween,
+									Padding:        core.Symmetric(4, 8),
+									Gap:            8,
+								},
+								Children: rowChildren,
+							})
+						}
+						return core.View{
+							Style:    core.Style{Padding: core.Symmetric(4, 4), Gap: 1},
+							Children: rows,
+						}
+					}),
 				},
 			},
 		},

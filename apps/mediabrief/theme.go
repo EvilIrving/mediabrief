@@ -132,8 +132,10 @@ func (t ThemeTokens) role(name string) core.Color {
 }
 
 func (t ThemeTokens) Bg() core.Color          { return t.cx.Palette().Background }
-func (t ThemeTokens) Surface() core.Color     { return t.cx.Palette().Surface }
-func (t ThemeTokens) Surface2() core.Color    { return t.role("surface2") }
+func (t ThemeTokens) Surface() core.Color        { return t.cx.Palette().Surface }
+func (t ThemeTokens) SurfaceHover() core.Color   { return t.cx.Palette().SurfaceHover }
+func (t ThemeTokens) SurfacePressed() core.Color { return t.cx.Palette().SurfacePressed }
+func (t ThemeTokens) Surface2() core.Color       { return t.role("surface2") }
 func (t ThemeTokens) Surface3() core.Color    { return t.role("surface3") }
 func (t ThemeTokens) Border() core.Color      { return t.cx.Palette().Border }
 func (t ThemeTokens) BorderLight() core.Color { return t.role("borderLight") }

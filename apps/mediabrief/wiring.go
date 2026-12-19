@@ -2,26 +2,31 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/EvilIrving/mediabrief/internal/agentloop"
 	"github.com/EvilIrving/mediabrief/internal/asr"
 	"github.com/EvilIrving/mediabrief/internal/contracts"
-	"github.com/EvilIrving/mediabrief/internal/llm"
 	"github.com/EvilIrving/mediabrief/internal/media"
+	"github.com/EvilIrving/mediabrief/internal/mediamcp"
+	"github.com/EvilIrving/mediabrief/internal/modelcatalog"
 	"github.com/EvilIrving/mediabrief/internal/pipeline"
 	"github.com/EvilIrving/mediabrief/internal/runtimekit"
 	"github.com/EvilIrving/mediabrief/internal/search"
 	"github.com/EvilIrving/mediabrief/internal/store"
+	agio "github.com/nsgo-dev/nsgo-agio"
+	"github.com/nsgo-dev/nsgo-agio/agent"
+	"github.com/nsgo-dev/nsgo-agio/agent/builtin"
+	"github.com/nsgo-dev/nsgo-agio/host"
+	"github.com/nsgo-dev/nsgo-agio/shellenv"
 )
 
 func init() {
@@ -34,18 +39,32 @@ func init() {
 	}
 }
 
-type RealBackend struct {
-	dirs    runtimekit.AppDirs
-	store   *store.Store
-	diag    *runtimekit.DiagJournal
-	toolkit *media.Toolkit
-	media   *media.Client
-	models  *asr.ModelManager
-	catalog *llm.Catalog
+type sessionCookieOverride struct {
+	browser string
+	file    string
+	skipped bool
+}
 
-	mu       sync.Mutex
-	settings contracts.Settings
-	agents   map[string]*agentloop.Agent
+type RealBackend struct {
+	dirs          runtimekit.AppDirs
+	store         *store.Store
+	diag          *runtimekit.DiagJournal
+	toolkit       *media.Toolkit
+	media         *media.Client
+	models        *asr.ModelManager
+	mcpSrv        *mediamcp.Server
+	catalog       *modelcatalog.Catalog
+	builtinDriver *builtin.Driver
+	host          *host.Host
+	agio          *filteredAgioBackend
+	skillDir      string
+	baseEnv       []string
+
+	mu             sync.Mutex
+	settings       contracts.Settings
+	eventHook      func(UIEvent)
+	convBySession  map[string]string
+	sessionCookies map[string]sessionCookieOverride
 }
 
 func NewRealBackend(dirs runtimekit.AppDirs) (*RealBackend, error) {
@@ -78,25 +97,119 @@ func NewRealBackend(dirs runtimekit.AppDirs) (*RealBackend, error) {
 		cfg = contracts.DefaultSettings()
 		_ = diag.Warn("store", "settings_load_fallback", "", map[string]any{"error": err.Error()})
 	}
-	search.NormalizeSettings(&cfg)
-	tk.SetProxyURL(cfg.ProxyURL)
-	mm.SetProxyURL(cfg.ProxyURL)
-	cat := llm.NewCatalog(llm.CatalogOptions{
-		CacheDir: dirs.ModelsDir,
+	cat := modelcatalog.New(modelcatalog.Options{
+		CacheDir: dirs.DataDir,
 		ProxyURL: cfg.ProxyURL,
 	})
+	contracts.NormalizeLLMSettings(&cfg)
+	sanitizeSettingsModels(&cfg, cat)
+	search.NormalizeSettings(&cfg)
+	cfg.SyncActiveProfiles()
+	tk.SetProxyURL(cfg.ProxyURL)
+	mm.SetProxyURL(cfg.ProxyURL)
+
+	skillDir, err := mediamcp.EnsureSkillDir(filepath.Join(dirs.DataDir, "skills"))
+	if err != nil {
+		return nil, err
+	}
 
 	b := &RealBackend{
-		dirs:     dirs,
-		store:    st,
-		diag:     diag,
-		toolkit:  tk,
-		media:    mc,
-		models:   mm,
-		catalog:  cat,
-		settings: cfg,
-		agents:   make(map[string]*agentloop.Agent),
+		dirs:           dirs,
+		store:          st,
+		diag:           diag,
+		toolkit:        tk,
+		media:          mc,
+		models:         mm,
+		catalog:        cat,
+		skillDir:       skillDir,
+		settings:       cfg,
+		convBySession:  make(map[string]string),
+		sessionCookies: make(map[string]sessionCookieOverride),
 	}
+
+	mcpSrv, err := mediamcp.Listen(mediamcp.ServerOptions{
+		Tools:         &realMediaToolset{backend: b},
+		Search:        b.buildSearchClient(cfg),
+		CookieBrowser: cfg.CookieBrowser,
+		CookieFile:    cfg.CookieFile,
+		ASREngine:     cfg.ASREngine,
+		Hooks: mediamcp.Hooks{
+			OnStatus: func(sessionID string, status contracts.SessionStatus, note, title, platform string) {
+				b.emitEvent(UIEvent{
+					Kind:      EventSessionUpdated,
+					SessionID: sessionID,
+					Status:    status,
+					StageNote: note,
+					Title:     title,
+					Platform:  platform,
+				})
+			},
+			OnBundle: func(sessionID string, bundle *contracts.TranscriptBundle, _ bool) {
+				b.emitEvent(UIEvent{
+					Kind:      EventBundleReady,
+					SessionID: sessionID,
+					Bundle:    bundle,
+					Title:     bundle.Meta.Title,
+					Platform:  bundle.Meta.Platform,
+				})
+			},
+			OnAction: func(sessionID string, action contracts.ActionRequest) {
+				actCopy := action
+				b.emitEvent(UIEvent{
+					Kind:      EventActionRequest,
+					SessionID: sessionID,
+					Status:    contracts.StatusWaitingUser,
+					StageNote: action.Title,
+					Action:    &actCopy,
+					Platform:  action.Platform,
+				})
+			},
+			OnSummary: func(sessionID string, bundle *contracts.TranscriptBundle, summary *contracts.SummaryResult) {
+				b.emitEvent(UIEvent{
+					Kind:      EventSummaryDone,
+					SessionID: sessionID,
+					Status:    contracts.StatusReady,
+					StageNote: "整理完成",
+					Bundle:    bundle,
+					Summary:   summary,
+					Title:     bundle.Meta.Title,
+					Platform:  bundle.Meta.Platform,
+				})
+			},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	b.mcpSrv = mcpSrv
+
+	baseEnv := shellenv.Load()
+	b.baseEnv = baseEnv
+	runtimeEnv := envWithProxy(baseEnv, cfg.ProxyURL)
+	builtinDriver := &builtin.Driver{
+		SessionsDir: filepath.Join(dirs.DataDir, "agio-builtin"),
+		Env:         runtimeEnv,
+		Client:      dynamicStreamingHTTPClient(func() string { return b.currentSettings().ProxyURL }),
+		Models: func() []builtin.ModelConfig {
+			return builtinModelsFromSettingsWithCatalog(b.currentSettings(), b.catalog)
+		},
+	}
+	b.builtinDriver = builtinDriver
+
+	b.host = host.New(host.Options{
+		Dir:            st.ArtifactsRoot(),
+		StateDir:       filepath.Join(dirs.DataDir, "agio-proc"),
+		Env:            runtimeEnv,
+		Skills:         []string{skillDir},
+		Disabled:       disabledToolsFromSettings(cfg),
+		DisabledModels: slices.Clone(cfg.AgioDisabledModels),
+		LastModel:      cfg.AgioLastModel,
+		Drivers: map[agent.Tool]agent.Driver{
+			agent.Builtin: builtinDriver,
+		},
+	})
+	b.agio = newFilteredAgioBackend(b.host, cat)
+
 	_ = diag.Info("app", "backend_initialized", "", map[string]any{
 		"data_dir":   dirs.DataDir,
 		"config_dir": dirs.ConfigDir,
@@ -105,48 +218,416 @@ func NewRealBackend(dirs runtimekit.AppDirs) (*RealBackend, error) {
 	return b, nil
 }
 
+func (b *RealBackend) Close() error {
+	var firstErr error
+	if b.agio != nil {
+		if err := b.agio.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	} else if b.host != nil {
+		if err := b.host.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if b.mcpSrv != nil {
+		if err := b.mcpSrv.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (b *RealBackend) Agio() agio.Backend {
+	if b.agio != nil {
+		return b.agio
+	}
+	return b.host
+}
+
+func (b *RealBackend) SetEventHook(fn func(UIEvent)) {
+	b.mu.Lock()
+	b.eventHook = fn
+	b.mu.Unlock()
+}
+
+func (b *RealBackend) emitEvent(ev UIEvent) {
+	b.mu.Lock()
+	hook := b.eventHook
+	b.mu.Unlock()
+	if hook != nil {
+		hook(ev)
+	}
+}
+
+func (b *RealBackend) buildSearchClient(cfg contracts.Settings) search.Client {
+	return search.NewClient(search.Config{
+		Provider:         cfg.SearchProvider,
+		BaseURL:          cfg.SearchBaseURL,
+		APIKey:           cfg.SearchAPIKey,
+		ProxyURL:         cfg.ProxyURL,
+		AnySearchEnvPath: filepath.Join(b.dirs.DataDir, "anysearch.env"),
+	})
+}
+
+func (b *RealBackend) effectiveSessionCookies(sessionID string, cfg contracts.Settings) (string, string) {
+	b.mu.Lock()
+	ov, hasOverride := b.sessionCookies[sessionID]
+	b.mu.Unlock()
+	if hasOverride {
+		if ov.skipped {
+			return "", ""
+		}
+		return ov.browser, ov.file
+	}
+	return cfg.CookieBrowser, cfg.CookieFile
+}
+
+func (b *RealBackend) EnsureSessionConversation(sess contracts.Session) (string, error) {
+	artDir, err := b.store.EnsureArtifactDir(sess.ID)
+	if err != nil {
+		return "", err
+	}
+	cfg := b.currentSettings()
+	cookieBrowser, cookieFile := b.effectiveSessionCookies(sess.ID, cfg)
+	mcpAgent := b.mcpSrv.RegisterSession(mediamcp.SessionState{
+		SessionID:      sess.ID,
+		Title:          sess.Title,
+		SourceURL:      sess.SourceURL,
+		LocalFile:      sess.LocalFile,
+		Platform:       sess.Platform,
+		OutputLanguage: firstNonEmptyStr(sess.OutputLanguage, cfg.OutputLanguage, "zh"),
+		SummaryMode:    firstNonEmptyStr(sess.SummaryMode, cfg.SummaryMode, "standard"),
+		CookieBrowser:  cookieBrowser,
+		CookieFile:     cookieFile,
+		ASREngine:      cfg.ASREngine,
+		ArtifactDir:    artDir,
+		Model:          firstNonEmptyStr(sess.AgioModel, cfg.AgioLastModel),
+		Bundle:         sess.Bundle,
+		Summary:        sess.Summary,
+	})
+
+	b.mu.Lock()
+	existingID := b.convBySession[sess.ID]
+	b.mu.Unlock()
+	if existingID != "" && b.host.State().Conversation(existingID) != nil {
+		return existingID, nil
+	}
+
+	convID, err := b.host.Create(agio.Create{
+		Dir:        artDir,
+		Title:      sess.Title,
+		Skills:     []string{b.skillDir},
+		MCPServers: []agent.MCPServer{mcpAgent},
+		Model:      sess.AgioModel,
+		Effort:     sess.AgioEffort,
+		Tier:       sess.AgioTier,
+		Cursor:     sess.AgioCursor,
+		Earlier:    toAgioEarlier(sess.AgioEarlier),
+		Created:    sess.CreatedAt,
+		Updated:    sess.UpdatedAt,
+	})
+	if err != nil {
+		return "", err
+	}
+	if c := b.host.State().Conversation(convID); c != nil && c.Model != "" {
+		b.mcpSrv.UpdateSession(sess.ID, func(st *mediamcp.SessionState) {
+			st.Model = c.Model
+		})
+	}
+	b.mu.Lock()
+	b.convBySession[sess.ID] = convID
+	b.mu.Unlock()
+	return convID, nil
+}
+
+func (b *RealBackend) SessionConvID(sessionID string) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.convBySession[sessionID]
+}
+
+func (b *RealBackend) PrepareMediaPrompt(sess contracts.Session, userText, localFile string) (string, []string) {
+	return formatMediaInitialPrompt(sess, userText, localFile)
+}
+
+func (b *RealBackend) ApplyActionChoice(sess *contracts.Session, actionID, chosenID, userInput string) (string, error) {
+	if sess == nil {
+		return "", errors.New("session is nil")
+	}
+	var (
+		ov         sessionCookieOverride
+		choiceNote string
+	)
+	switch chosenID {
+	case "cookie_file":
+		ov.file = firstNonEmptyStr(userInput, b.currentSettings().CookieFile)
+		choiceNote = fmt.Sprintf("已提供本地 cookies.txt 文件（%s），请使用该凭证继续提取字幕或音轨并完成校对与摘要整理。", ov.file)
+	case "skip":
+		ov.skipped = true
+		choiceNote = "已选择跳过浏览器 Cookie，请尝试无 Cookie 提取或改用音频下载加本地语音转录完成整理。"
+	default:
+		ov.browser = chosenID
+		choiceNote = fmt.Sprintf("已授权读取 %s 浏览器 Cookie，请继续提取字幕或音轨并完成校对与摘要整理。", chosenID)
+	}
+
+	b.mu.Lock()
+	b.sessionCookies[sess.ID] = ov
+	b.mu.Unlock()
+
+	b.mcpSrv.UpdateSession(sess.ID, func(st *mediamcp.SessionState) {
+		st.CookieBrowser = ov.browser
+		st.CookieFile = ov.file
+	})
+	if sess.PendingAction != nil && (actionID == "" || sess.PendingAction.ID == actionID) {
+		sess.PendingAction.Resolved = true
+		sess.PendingAction.ChosenID = chosenID
+		sess.PendingAction.UserInput = userInput
+	}
+	return choiceNote, nil
+}
+
+func (b *RealBackend) SuggestSessionTitle(ctx context.Context, prompt, uiLang string) (string, error) {
+	cfg := b.currentSettings()
+	if uiLang != "" {
+		cfg.UILanguage = uiLang
+	}
+	np, ok := namingProviderFromSettings(cfg)
+	if !ok {
+		return "", errors.New("no naming model configured")
+	}
+	return np.Suggest(ctx, prompt)
+}
+
+func (b *RealBackend) RunLocalFastPath(ctx context.Context, session *contracts.Session, text, localFile string, emit func(UIEvent)) {
+	if session == nil {
+		return
+	}
+	artDir, err := b.store.EnsureArtifactDir(session.ID)
+	if err != nil {
+		emit(UIEvent{Kind: EventError, SessionID: session.ID, Err: err.Error()})
+		return
+	}
+	cfg := b.currentSettings()
+	toolset := &realMediaToolset{backend: b}
+
+	var (
+		bundle *contracts.TranscriptBundle
+		runErr error
+	)
+
+	if localFile != "" {
+		ext := strings.ToLower(filepath.Ext(localFile))
+		if ext == ".txt" || ext == ".md" || ext == ".srt" || ext == ".vtt" {
+			emit(UIEvent{Kind: EventSessionUpdated, SessionID: session.ID, Status: contracts.StatusExploring, StageNote: "读取本地文稿"})
+			bundle, runErr = toolset.ReadTextFile(localFile)
+		} else {
+			emit(UIEvent{Kind: EventSessionUpdated, SessionID: session.ID, Status: contracts.StatusTranscribing, StageNote: "执行本地语音转录"})
+			bundle, runErr = toolset.TranscribeLocal(ctx, localFile, cfg.OutputLanguage, cfg.ASREngine)
+		}
+	} else if session.SourceURL != "" {
+		cookieBrowser, cookieFile := b.effectiveSessionCookies(session.ID, cfg)
+		emit(UIEvent{Kind: EventSessionUpdated, SessionID: session.ID, Status: contracts.StatusExploring, StageNote: "探查媒体源"})
+		probe, pErr := toolset.ProbeURL(ctx, session.SourceURL, cookieBrowser, cookieFile)
+		if pErr != nil && probe.NeedCookie {
+			req := contracts.ActionRequest{
+				ID:       fmt.Sprintf("act_%d", time.Now().UnixMilli()),
+				Kind:     contracts.ActionNeedCookie,
+				Title:    "需要站点登录 Cookie",
+				Detail:   firstNonEmptyStr(probe.Note, "当前站点要求浏览器登录态才能获取高清字幕或音轨。"),
+				Platform: probe.Platform,
+				Options:  fastPathCookieOptions(toolset.ListCookieBrowsers()),
+			}
+			emit(UIEvent{Kind: EventActionRequest, SessionID: session.ID, Status: contracts.StatusWaitingUser, Action: &req, Platform: probe.Platform})
+			return
+		}
+		if pErr != nil {
+			emit(UIEvent{Kind: EventError, SessionID: session.ID, Err: pErr.Error()})
+			return
+		}
+		if len(probe.SubtitleLangs) > 0 || len(probe.AutoSubLangs) > 0 {
+			bundle, runErr = toolset.FetchSubtitles(ctx, session.SourceURL, cfg.OutputLanguage, cookieBrowser, cookieFile)
+		}
+		if bundle == nil {
+			emit(UIEvent{Kind: EventSessionUpdated, SessionID: session.ID, Status: contracts.StatusTranscribing, StageNote: "下载音频并执行本地转录"})
+			audioPath, meta, dErr := toolset.DownloadAudio(ctx, session.SourceURL, cookieBrowser, cookieFile)
+			if dErr != nil {
+				runErr = dErr
+			} else {
+				bundle, runErr = toolset.TranscribeLocal(ctx, audioPath, cfg.OutputLanguage, cfg.ASREngine)
+				if bundle != nil {
+					if meta.Title != "" {
+						bundle.Meta.Title = meta.Title
+					}
+					if meta.Platform != "" {
+						bundle.Meta.Platform = meta.Platform
+					}
+					bundle.Meta.URL = session.SourceURL
+				}
+			}
+		}
+	} else {
+		bundle = &contracts.TranscriptBundle{
+			Meta: contracts.MediaMeta{
+				ID:           session.ID,
+				Platform:     "local",
+				Title:        session.Title,
+				SourceMethod: "text",
+				CreatedAt:    time.Now().UTC(),
+			},
+			RawText: strings.TrimSpace(text),
+		}
+	}
+
+	if runErr != nil || bundle == nil {
+		errMsg := "未能提取可用文稿"
+		if runErr != nil {
+			errMsg = runErr.Error()
+		}
+		emit(UIEvent{Kind: EventError, SessionID: session.ID, Err: errMsg})
+		return
+	}
+
+	bundle.ArtifactDir = artDir
+	if bundle.Meta.ID == "" {
+		bundle.Meta.ID = session.ID
+	}
+	if bundle.Meta.CreatedAt.IsZero() {
+		bundle.Meta.CreatedAt = time.Now().UTC()
+	}
+	cleanMD := pipeline.FormatTimestampedTranscript(bundle)
+	sum := &contracts.SummaryResult{
+		SessionID:       session.ID,
+		ArtifactDir:     artDir,
+		OutputLanguage:  firstNonEmptyStr(session.OutputLanguage, cfg.OutputLanguage, "zh"),
+		Mode:            firstNonEmptyStr(session.SummaryMode, cfg.SummaryMode, "standard"),
+		SummaryMarkdown: "## 本地直通文稿已就绪\n\n已通过本地工具提取原始字幕或语音转录稿，可在「转录稿」与「产物文件」标签页查看或导出。\n\n若需自动生成结构化摘要与专有名词联网校对，可直接使用本机已登录的 Claude Code、Codex、pi、OpenCode 等 CLI，或在「设置 → Agent 与模型」中填入任意内置 API Key。",
+		CleanTranscript: cleanMD,
+		Model:           "local-direct",
+		GeneratedAt:     time.Now().UTC(),
+	}
+	_ = pipeline.WriteArtifacts(artDir, bundle, sum)
+	emit(UIEvent{Kind: EventBundleReady, SessionID: session.ID, Bundle: bundle, Title: bundle.Meta.Title, Platform: bundle.Meta.Platform})
+	emit(UIEvent{Kind: EventSummaryDone, SessionID: session.ID, Status: contracts.StatusReady, Bundle: bundle, Summary: sum, Title: bundle.Meta.Title, Platform: bundle.Meta.Platform})
+}
+
+func fastPathCookieOptions(browsers []string) []contracts.ActionOption {
+	if len(browsers) == 0 {
+		browsers = []string{"chrome", "safari", "edge", "firefox"}
+	}
+	opts := make([]contracts.ActionOption, 0, len(browsers)+2)
+	for i, br := range browsers {
+		opts = append(opts, contracts.ActionOption{
+			ID:      br,
+			Label:   "使用 " + strings.ToUpper(br[:1]) + br[1:] + " Cookie",
+			Primary: i == 0,
+		})
+	}
+	opts = append(opts,
+		contracts.ActionOption{ID: "cookie_file", Label: "使用 cookies.txt"},
+		contracts.ActionOption{ID: "skip", Label: "无 Cookie 重试"},
+	)
+	return opts
+}
+
 func (b *RealBackend) LoadSettings() (contracts.Settings, error) {
 	cfg, err := b.store.LoadSettings()
 	if err != nil {
 		def := contracts.DefaultSettings()
+		contracts.NormalizeLLMSettings(&def)
+		sanitizeSettingsModels(&def, b.catalog)
 		search.NormalizeSettings(&def)
 		def.SyncActiveProfiles()
 		return def, err
 	}
+	contracts.NormalizeLLMSettings(&cfg)
+	sanitizeSettingsModels(&cfg, b.catalog)
 	search.NormalizeSettings(&cfg)
 	cfg.SyncActiveProfiles()
 	b.mu.Lock()
 	b.settings = cfg.Clone()
 	b.mu.Unlock()
-	return cfg.Clone(), nil
+	return cfg, nil
 }
 
 func (b *RealBackend) SaveSettings(s contracts.Settings) error {
+	contracts.NormalizeLLMSettings(&s)
+	sanitizeSettingsModels(&s, b.catalog)
 	search.NormalizeSettings(&s)
 	s.SyncActiveProfiles()
 	if err := b.store.SaveSettings(s); err != nil {
 		return err
 	}
 	b.mu.Lock()
+	prev := b.settings.Clone()
 	b.settings = s.Clone()
 	b.mu.Unlock()
-	b.toolkit.SetProxyURL(s.ProxyURL)
-	b.models.SetProxyURL(s.ProxyURL)
-	if b.catalog != nil {
-		b.catalog.SetProxyURL(s.ProxyURL)
+
+	if prev.ProxyURL != s.ProxyURL {
+		b.toolkit.SetProxyURL(s.ProxyURL)
+		b.models.SetProxyURL(s.ProxyURL)
+		if b.catalog != nil {
+			b.catalog.SetProxyURL(s.ProxyURL)
+		}
+		if b.builtinDriver != nil {
+			b.builtinDriver.SetEnv(envWithProxy(b.baseEnv, s.ProxyURL))
+		}
 	}
-	_ = b.diag.Info("settings", "saved", "", map[string]any{
-		"agent_backend":        s.AgentBackend,
-		"llm_provider":         s.LLMProvider,
-		"llm_protocol":         s.LLMProtocol,
-		"llm_reasoning_effort": s.LLMReasoningEffort,
-		"asr_engine":           s.ASREngine,
-		"asr_model":            s.ASRModel,
-		"search_provider":      s.SearchProvider,
-		"output_lang":          s.OutputLanguage,
-		"theme":                s.Theme,
-	})
+	if b.mcpSrv != nil {
+		b.mcpSrv.SetDefaults(s.CookieBrowser, s.CookieFile, s.ASREngine, b.buildSearchClient(s))
+	}
+	if b.host != nil && !slices.Equal(prev.AgioDisabledModels, s.AgioDisabledModels) {
+		nextSet := make(map[string]bool, len(s.AgioDisabledModels))
+		for _, k := range s.AgioDisabledModels {
+			nextSet[k] = true
+		}
+		var turnOff, turnOn []string
+		for _, k := range s.AgioDisabledModels {
+			if !slices.Contains(prev.AgioDisabledModels, k) {
+				turnOff = append(turnOff, k)
+			}
+		}
+		for _, k := range prev.AgioDisabledModels {
+			if !nextSet[k] {
+				turnOn = append(turnOn, k)
+			}
+		}
+		if len(turnOff) > 0 {
+			_ = b.host.EnableModels(turnOff, false)
+		}
+		if len(turnOn) > 0 {
+			_ = b.host.EnableModels(turnOn, true)
+		}
+	}
+	if b.host != nil && settingsAffectAgentHost(prev, s) {
+		disabledSet := map[agent.Tool]bool{}
+		for _, t := range disabledToolsFromSettings(s) {
+			disabledSet[t] = true
+		}
+		for _, t := range agent.Tools {
+			_ = b.host.Enable(t, !disabledSet[t])
+		}
+		if b.agio != nil {
+			b.agio.Discover()
+		} else {
+			b.host.Discover()
+		}
+	}
 	return nil
+}
+
+func settingsAffectAgentHost(prev, next contracts.Settings) bool {
+	if prev.ProxyURL != next.ProxyURL ||
+		prev.AgentBackend != next.AgentBackend ||
+		prev.LLMProvider != next.LLMProvider ||
+		prev.LLMProtocol != next.LLMProtocol ||
+		prev.LLMBaseURL != next.LLMBaseURL ||
+		prev.LLMAPIKey != next.LLMAPIKey ||
+		prev.LLMModel != next.LLMModel ||
+		prev.LLMReasoningEffort != next.LLMReasoningEffort ||
+		!slices.Equal(prev.AgioDisabledAgents, next.AgioDisabledAgents) {
+		return true
+	}
+	return !reflect.DeepEqual(prev.LLMProviders, next.LLMProviders)
 }
 
 func (b *RealBackend) currentSettings() contracts.Settings {
@@ -156,28 +637,49 @@ func (b *RealBackend) currentSettings() contracts.Settings {
 }
 
 func (b *RealBackend) ListSessions() ([]contracts.Session, error) {
-	ptrs, err := b.store.ListSessions()
+	list, err := b.store.ListSessions()
 	if err != nil {
 		return nil, err
 	}
-	out := make([]contracts.Session, 0, len(ptrs))
-	for _, p := range ptrs {
-		if p != nil {
-			out = append(out, *p)
-		}
+	out := make([]contracts.Session, len(list))
+	for i, s := range list {
+		out[i] = *s
 	}
 	return out, nil
 }
 
 func (b *RealBackend) SaveSession(s contracts.Session) error {
+	if b.mcpSrv != nil {
+		b.mcpSrv.UpdateSession(s.ID, func(st *mediamcp.SessionState) {
+			if s.Title != "" {
+				st.Title = s.Title
+			}
+			if s.OutputLanguage != "" {
+				st.OutputLanguage = s.OutputLanguage
+			}
+			if s.SummaryMode != "" {
+				st.SummaryMode = s.SummaryMode
+			}
+			if s.AgioModel != "" {
+				st.Model = s.AgioModel
+			}
+		})
+	}
 	return b.store.SaveSession(&s)
 }
 
 func (b *RealBackend) DeleteSession(id string) error {
 	b.mu.Lock()
-	delete(b.agents, id)
+	convID := b.convBySession[id]
+	delete(b.convBySession, id)
+	delete(b.sessionCookies, id)
 	b.mu.Unlock()
-	_ = runtimekit.ClearCheckpoint(b.dirs.CheckpointsDir, id)
+	if convID != "" && b.host != nil {
+		_ = b.host.Remove(convID)
+	}
+	if b.mcpSrv != nil {
+		b.mcpSrv.ForgetSession(id)
+	}
 	return b.store.DeleteSession(id)
 }
 
@@ -191,11 +693,9 @@ func (b *RealBackend) ListToolsStatus(ctx context.Context) []ToolStatusInfo {
 	statuses := b.toolkit.StatusAll(ctx)
 	out := make([]ToolStatusInfo, 0, len(statuses))
 	for _, st := range statuses {
-		detail := st.Source
-		if !st.Installed {
-			detail = "未安装（首次使用时自动按 SHA-256 下载）"
-		} else if st.Path != "" {
-			detail = st.Source + " · " + filepath.Base(st.Path)
+		detail := "未安装（首次使用时将自动下载）"
+		if st.Installed {
+			detail = st.Source
 		}
 		out = append(out, ToolStatusInfo{
 			Name:      st.ID,
@@ -210,14 +710,12 @@ func (b *RealBackend) ListToolsStatus(ctx context.Context) []ToolStatusInfo {
 }
 
 func (b *RealBackend) UpdateYTDLP(ctx context.Context) (string, error) {
-	_ = b.diag.Info("media", "ytdlp_update_start", "", nil)
-	out, err := b.toolkit.UpdateYTDLP(ctx)
+	b.toolkit.SetProxyURL(b.currentSettings().ProxyURL)
+	ver, err := b.toolkit.UpdateYTDLP(ctx)
 	if err != nil {
-		_ = b.diag.Error("media", "ytdlp_update_failed", "", map[string]any{"error": err.Error()})
-		return out, err
+		return "", err
 	}
-	_ = b.diag.Info("media", "ytdlp_update_ok", "", map[string]any{"output": out})
-	return out, nil
+	return strings.TrimSpace(ver), nil
 }
 
 func (b *RealBackend) DefaultCookiePath() string {
@@ -225,127 +723,56 @@ func (b *RealBackend) DefaultCookiePath() string {
 }
 
 func formatDefaultCookiePath(goos, configDir string) string {
-	dir := strings.TrimSpace(configDir)
-	if dir == "" {
-		switch goos {
-		case "windows":
-			return `%APPDATA%\MediaBrief\cookies.txt`
-		case "darwin":
-			return "~/Library/Application Support/MediaBrief/cookies.txt"
-		default:
-			return "~/.config/mediabrief/cookies.txt"
-		}
+	if configDir != "" {
+		return filepath.Join(configDir, "cookies.txt")
 	}
-	full := filepath.Join(dir, "cookies.txt")
+	if resolved, err := runtimekit.ResolveDirs(runtimekit.DefaultAppName); err == nil && resolved.ConfigDir != "" {
+		return filepath.Join(resolved.ConfigDir, "cookies.txt")
+	}
 	if goos == "windows" {
-		if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
-			cleanBase := strings.TrimRight(appData, `\/`)
-			if len(full) > len(cleanBase) && strings.EqualFold(full[:len(cleanBase)], cleanBase) && (full[len(cleanBase)] == '\\' || full[len(cleanBase)] == '/') {
-				return "%APPDATA%" + full[len(cleanBase):]
-			}
+		if appData := os.Getenv("APPDATA"); appData != "" {
+			return filepath.Join(appData, runtimekit.DefaultAppName, "cookies.txt")
 		}
-		return full
+		return filepath.Join("AppData", "Roaming", runtimekit.DefaultAppName, "cookies.txt")
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		cleanHome := strings.TrimRight(home, "/")
-		if strings.HasPrefix(full, cleanHome+"/") {
-			return "~" + full[len(cleanHome):]
+		if goos == "darwin" {
+			return filepath.Join(home, "Library", "Application Support", runtimekit.DefaultAppName, "cookies.txt")
 		}
+		return filepath.Join(home, ".config", "mediabrief", "cookies.txt")
 	}
-	return full
+	return "cookies.txt"
 }
 
 func (b *RealBackend) TestLLMConnection(ctx context.Context, s contracts.Settings) (string, error) {
-	apiKey := strings.TrimSpace(s.LLMAPIKey)
-	if apiKey == "" {
-		return "", fmt.Errorf("请先填写 API Key")
+	contracts.NormalizeLLMSettings(&s)
+	sanitizeSettingsModels(&s, b.catalog)
+	key := strings.TrimSpace(s.LLMAPIKey)
+	if key == "" {
+		return "", errors.New("请先填写 API Key")
 	}
-	if ctx == nil {
-		ctx = context.Background()
+	if models, err := listRemoteModelsWithCatalog(ctx, s, b.catalog, false); err == nil && len(models) > 0 {
+		cur := strings.TrimSpace(s.LLMModel)
+		if cur != "" && slices.Contains(models, cur) {
+			return fmt.Sprintf("连接正常 · %s（共 %d 个最新模型）", cur, len(models)), nil
+		}
+		return fmt.Sprintf("连接正常 · 可用 %d 个最新模型", len(models)), nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-
-	llm.NormalizeSettings(&s)
-	adapter := llm.NewAdapter(llm.Config{
-		Provider:       s.LLMProvider,
-		Protocol:       s.LLMProtocol,
-		BaseURL:        s.LLMBaseURL,
-		APIKey:         apiKey,
-		Model:          s.LLMModel,
-		ProxyURL:       s.ProxyURL,
-		DisableRetries: true,
-	})
-	res, err := adapter.Ping(ctx)
-	if err != nil {
-		return "", sanitizeSecret(err.Error(), apiKey)
-	}
-	return fmt.Sprintf("HTTP %d · %dms", res.StatusCode, res.Latency.Milliseconds()), nil
+	return probeModelCompletion(ctx, s, key)
 }
 
-func (b *RealBackend) ResolveLLMModel(providerID, modelID string) (contracts.LLMModelInfo, bool) {
-	if b != nil && b.catalog != nil {
-		return b.catalog.ResolveModel(providerID, modelID)
-	}
-	return llm.DefaultCatalog().ResolveModel(providerID, modelID)
-}
-
-func (b *RealBackend) ListLLMModels(ctx context.Context, s contracts.Settings) ([]contracts.LLMModelInfo, error) {
-	rawURL := strings.TrimSpace(s.LLMBaseURL)
-	apiKey := strings.TrimSpace(s.LLMAPIKey)
-	llm.NormalizeSettings(&s)
-	if s.LLMProvider == "custom" {
-		if rawURL == "" {
-			return nil, fmt.Errorf("请先填写 Base URL")
-		}
-		if apiKey == "" {
-			return nil, fmt.Errorf("请先填写 API Key")
-		}
-	}
-	if b.catalog != nil {
-		b.catalog.SetProxyURL(s.ProxyURL)
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-
-	adapter := llm.NewAdapter(llm.Config{
-		Provider:        s.LLMProvider,
-		Protocol:        s.LLMProtocol,
-		BaseURL:         s.LLMBaseURL,
-		APIKey:          apiKey,
-		Model:           s.LLMModel,
-		ReasoningEffort: s.LLMReasoningEffort,
-		ProxyURL:        s.ProxyURL,
-		Catalog:         b.catalog,
-		MaxRetries:      1,
-		RetryBaseDelay:  250 * time.Millisecond,
-	})
-	models, err := adapter.ListModels(ctx)
-	if err != nil {
-		return nil, sanitizeSecret(err.Error(), apiKey)
-	}
-	return models, nil
+func (b *RealBackend) ListLLMModels(ctx context.Context, s contracts.Settings) ([]string, error) {
+	return listRemoteModelsWithCatalog(ctx, s, b.catalog, true)
 }
 
 func (b *RealBackend) TestSearchConnection(ctx context.Context, s contracts.Settings) (string, error) {
-	if ctx == nil {
-		ctx = context.Background()
+	search.NormalizeSettings(&s)
+	sc := b.buildSearchClient(s)
+	detail, err := sc.Ping(ctx)
+	if err != nil {
+		return "", sanitizeErrSecret(err, s.SearchAPIKey)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-
-	client := search.NewClientFromSettings(s)
-	return client.Ping(ctx)
-}
-
-func sanitizeSecret(msg, secret string) error {
-	if secret != "" {
-		msg = strings.ReplaceAll(msg, secret, "[redacted]")
-	}
-	return errors.New(msg)
+	return detail, nil
 }
 
 func (b *RealBackend) DownloadASRModel(ctx context.Context, modelID, mirror string) (string, error) {
@@ -353,444 +780,63 @@ func (b *RealBackend) DownloadASRModel(ctx context.Context, modelID, mirror stri
 	b.toolkit.SetProxyURL(cfg.ProxyURL)
 	b.models.SetProxyURL(cfg.ProxyURL)
 
-	_ = b.diag.Info("asr", "model_download_start", "", map[string]any{"model": modelID, "mirror": mirror})
+	if _, err := b.toolkit.Ensure(ctx, media.ToolCrispASR, nil); err != nil {
+		_ = b.diag.Warn("asr", "ensure_crispasr_on_model_download_failed", "", map[string]any{"error": err.Error()})
+	}
 	path, err := b.models.Ensure(ctx, modelID, mirror, nil)
 	if err != nil {
-		_ = b.diag.Error("asr", "model_download_failed", "", map[string]any{"model": modelID, "error": err.Error()})
 		return "", err
 	}
-	if spec, ok := b.models.LookupSpec(modelID); ok && strings.TrimSpace(spec.SHA256) != "" {
-		if _, vadErr := b.models.EnsureVAD(ctx, mirror, nil); vadErr != nil {
-			_ = b.diag.Warn("asr", "vad_download_failed", "", map[string]any{"error": vadErr.Error()})
-		}
-		if _, toolErr := b.toolkit.Ensure(ctx, media.ToolCrispASR, nil); toolErr != nil {
-			_ = b.diag.Warn("asr", "crispasr_download_failed", "", map[string]any{"error": toolErr.Error()})
-		}
+	if _, vadErr := b.models.EnsureVAD(ctx, mirror, nil); vadErr != nil {
+		_ = b.diag.Warn("asr", "ensure_vad_on_model_download_failed", "", map[string]any{"error": vadErr.Error()})
 	}
-	_ = b.diag.Info("asr", "model_download_ok", "", map[string]any{"model": modelID, "path": path})
 	return path, nil
 }
 
-func (b *RealBackend) SendUserMessage(
-	ctx context.Context,
-	session *contracts.Session,
-	text string,
-	localFile string,
-	emit func(UIEvent),
-) {
-	if session == nil {
-		return
-	}
-	input := strings.TrimSpace(text)
-	if localFile != "" {
-		if input == "" {
-			input = localFile
-		} else if !strings.Contains(input, localFile) {
-			input = input + "\n" + localFile
-		}
-	}
-	b.runAgentCycle(ctx, session, false, "", "", input, emit)
-}
-
-func (b *RealBackend) ResolveAction(
-	ctx context.Context,
-	session *contracts.Session,
-	actionID, chosenID, userInput string,
-	emit func(UIEvent),
-) {
-	if session == nil {
-		return
-	}
-	b.runAgentCycle(ctx, session, true, actionID, chosenID, userInput, emit)
-}
-
-func (b *RealBackend) runAgentCycle(
-	ctx context.Context,
-	session *contracts.Session,
-	isResume bool,
-	actionID, chosenID, input string,
-	emit func(UIEvent),
-) {
-	cfg := b.currentSettings()
-	hadSummaryBefore := session.Summary != nil
-	runID := newRunID()
-	started := time.Now().UTC()
-	ledger := runtimekit.NewToolLedger()
-	prefixHash := runtimekit.ComputeSystemPrefixHash(cfg.AgentBackend + ":" + cfg.LLMModel)
-
-	llmClient := b.buildLLMClient(cfg)
-	llmConfigured := strings.TrimSpace(cfg.LLMAPIKey) != ""
-
-	ag := b.getOrCreateAgent(session.ID, llmClient, cfg, llmConfigured, !isResume)
-
-	msgID := fmt.Sprintf("asst-%d", time.Now().UnixNano())
-	var handedOff *contracts.TranscriptBundle
-
-	cb := agentloop.Callbacks{
-		OnTextDelta: func(delta string) {
-			emit(UIEvent{
-				Kind:      EventAssistantDelta,
-				SessionID: session.ID,
-				MessageID: msgID,
-				Delta:     delta,
-			})
-		},
-		OnToolUpdate: func(ev contracts.ToolEvent) {
-			recordLedgerEvent(ledger, ev)
-			emit(UIEvent{
-				Kind:      EventToolUpdate,
-				SessionID: session.ID,
-				MessageID: msgID,
-				Tool:      &ev,
-			})
-		},
-		OnActionRequest: func(req contracts.ActionRequest) {
-			cp := runtimekit.Checkpoint{
-				SchemaVersion:    runtimekit.CheckpointSchemaVersion,
-				SessionID:        session.ID,
-				RunID:            runID,
-				LeaseID:          runID,
-				SystemPrefixHash: prefixHash,
-				Tainted:          ledger.HasTaint(),
-				PendingAction:    &req,
-				Ledger:           ledger.Entries(),
-				SavedAt:          time.Now().UTC(),
-			}
-			_ = runtimekit.SaveCheckpoint(b.dirs.CheckpointsDir, cp)
-			emit(UIEvent{
-				Kind:      EventActionRequest,
-				SessionID: session.ID,
-				MessageID: msgID,
-				Status:    contracts.StatusWaitingUser,
-				StageNote: req.Title,
-				Action:    &req,
-			})
-		},
-		OnStatusChange: func(status contracts.SessionStatus, note string) {
-			emit(UIEvent{
-				Kind:      EventSessionUpdated,
-				SessionID: session.ID,
-				Status:    status,
-				StageNote: note,
-			})
-		},
-		OnTranscriptReady: func(bundle *contracts.TranscriptBundle) {
-			if bundle == nil {
-				return
-			}
-			artDir, err := b.store.EnsureArtifactDir(session.ID)
-			if err == nil {
-				bundle.ArtifactDir = artDir
-				_ = pipeline.WriteArtifacts(artDir, bundle, nil)
-			}
-			handedOff = bundle
-			emit(UIEvent{
-				Kind:      EventBundleReady,
-				SessionID: session.ID,
-				Status:    contracts.StatusSummarizing,
-				StageNote: "文稿就绪，开始生成摘要",
-				Title:     bundle.Meta.Title,
-				Platform:  bundle.Meta.Platform,
-				Bundle:    bundle,
-			})
-		},
-		OnTranscriptUpdated: func(bundle *contracts.TranscriptBundle) {
-			if bundle == nil {
-				return
-			}
-			artDir, err := b.store.EnsureArtifactDir(session.ID)
-			if err == nil {
-				bundle.ArtifactDir = artDir
-				_ = pipeline.WriteArtifacts(artDir, bundle, session.Summary)
-			}
-			if handedOff != nil {
-				handedOff = bundle
-			}
-			nextStatus := session.Status
-			if hadSummaryBefore {
-				nextStatus = contracts.StatusReady
-			}
-			emit(UIEvent{
-				Kind:      EventBundleReady,
-				SessionID: session.ID,
-				Status:    nextStatus,
-				StageNote: "文稿纠偏与术语校对已更新",
-				Title:     bundle.Meta.Title,
-				Platform:  bundle.Meta.Platform,
-				Bundle:    bundle,
-			})
-		},
-	}
-
-	var (
-		res *agentloop.RunResult
-		err error
-	)
-	if isResume {
-		_ = runtimekit.ClearCheckpoint(b.dirs.CheckpointsDir, session.ID)
-		res, err = ag.ResumeAction(ctx, session, actionID, chosenID, input, cb)
-	} else {
-		res, err = ag.RunSmartOrAgent(ctx, session, input, cb)
-	}
-
-	var errClass runtimekit.ErrorClass
-	if err != nil {
-		errClass = runtimekit.ClassifyError(0, err.Error(), err)
-		_ = b.diag.Error("agent", "turn_failed", session.ID, map[string]any{
-			"run_id":      runID,
-			"error_class": string(errClass),
-			"error":       err.Error(),
-		})
-		emit(UIEvent{
-			Kind:      EventError,
-			SessionID: session.ID,
-			Status:    contracts.StatusFailed,
-			StageNote: "执行失败",
-			Err:       err.Error(),
-		})
-		b.saveTrace(runID, session.ID, cfg, started, prefixHash, "failed", ledger, errClass)
-		emit(UIEvent{Kind: EventDone, SessionID: session.ID, Status: contracts.StatusFailed})
-		return
-	}
-
-	if res != nil && res.PendingAction != nil {
-		b.saveTrace(runID, session.ID, cfg, started, prefixHash, "waiting_user", ledger, "")
-		emit(UIEvent{Kind: EventDone, SessionID: session.ID, Status: contracts.StatusWaitingUser})
-		return
-	}
-
-	var summaryBundle *contracts.TranscriptBundle
-	if res != nil && res.StoppedReason == "handoff" && res.Bundle != nil {
-		summaryBundle = res.Bundle
-	} else if !hadSummaryBefore {
-		if handedOff != nil {
-			summaryBundle = handedOff
-		} else if res != nil && res.Bundle != nil {
-			summaryBundle = res.Bundle
-		}
-	}
-
-	if summaryBundle != nil {
-		b.runSummaryStage(ctx, session, summaryBundle, cfg, llmClient, llmConfigured, emit)
-	}
-
-	finalStatus := contracts.StatusReady
-	if summaryBundle == nil && res != nil && res.Status != "" {
-		finalStatus = res.Status
-	} else if session.Status == contracts.StatusFailed {
-		finalStatus = contracts.StatusFailed
-	}
-	b.saveTrace(runID, session.ID, cfg, started, prefixHash, string(finalStatus), ledger, "")
-	emit(UIEvent{Kind: EventDone, SessionID: session.ID, Status: finalStatus})
-}
-
-func (b *RealBackend) runSummaryStage(
-	ctx context.Context,
-	session *contracts.Session,
-	bundle *contracts.TranscriptBundle,
-	cfg contracts.Settings,
-	llmClient llm.Client,
-	llmConfigured bool,
-	emit func(UIEvent),
-) {
-	artDir, err := b.store.EnsureArtifactDir(session.ID)
-	if err == nil {
-		bundle.ArtifactDir = artDir
-	}
-
-	if !llmConfigured || llmClient == nil {
-		fallbackSummary := &contracts.SummaryResult{
-			SessionID:       session.ID,
-			ArtifactDir:     bundle.ArtifactDir,
-			OutputLanguage:  cfg.OutputLanguage,
-			Mode:            cfg.SummaryMode,
-			SummaryMarkdown: "原始文稿与时间戳已提取并保存至产物目录。在「设置与引擎」填写 LLM API Key 后即可自动生成结构化 AI 摘要与清洗版逐字稿。",
-			CleanTranscript: bundle.RawText,
-			Model:           "local-extract-only",
-			GeneratedAt:     time.Now().UTC(),
-		}
-		if bundle.ArtifactDir != "" {
-			_ = pipeline.WriteArtifacts(bundle.ArtifactDir, bundle, fallbackSummary)
-		}
-		session.Summary = fallbackSummary
-		session.Status = contracts.StatusReady
-		emit(UIEvent{
-			Kind:      EventSummaryDone,
-			SessionID: session.ID,
-			Status:    contracts.StatusReady,
-			StageNote: "原文已提取（待配置 LLM Key）",
-			Summary:   fallbackSummary,
-		})
-		return
-	}
-
-	emit(UIEvent{
-		Kind:      EventSessionUpdated,
-		SessionID: session.ID,
-		Status:    contracts.StatusSummarizing,
-		StageNote: "正在流式生成摘要并清洗逐字稿",
-	})
-
-	p := pipeline.New(llmClient)
-	sumRes, err := p.Run(ctx, session.ID, bundle, cfg, pipeline.Callbacks{
-		OnSummaryDelta: func(delta string) {
-			emit(UIEvent{
-				Kind:      EventSummaryDelta,
-				SessionID: session.ID,
-				Delta:     delta,
-			})
-		},
-		OnStageChange: func(stage string) {
-			emit(UIEvent{
-				Kind:      EventSessionUpdated,
-				SessionID: session.ID,
-				Status:    contracts.StatusSummarizing,
-				StageNote: stage,
-			})
-		},
-	})
-	if err != nil {
-		_ = b.diag.Error("pipeline", "summary_failed", session.ID, map[string]any{"error": err.Error()})
-		session.Status = contracts.StatusFailed
-		emit(UIEvent{
-			Kind:      EventError,
-			SessionID: session.ID,
-			Status:    contracts.StatusFailed,
-			StageNote: "摘要生成失败",
-			Err:       err.Error(),
-		})
-		return
-	}
-	if bundle.ArtifactDir != "" {
-		sumRes.ArtifactDir = bundle.ArtifactDir
-		if err := pipeline.WriteArtifacts(bundle.ArtifactDir, bundle, sumRes); err != nil {
-			_ = b.diag.Warn("pipeline", "artifact_write_failed", session.ID, map[string]any{"error": err.Error()})
-		}
-	}
-	session.Summary = sumRes
-	session.Status = contracts.StatusReady
-	emit(UIEvent{
-		Kind:      EventSummaryDone,
-		SessionID: session.ID,
-		Status:    contracts.StatusReady,
-		StageNote: "摘要与产物已归档",
-		Summary:   sumRes,
-	})
-}
-
-func (b *RealBackend) buildLLMClient(cfg contracts.Settings) llm.Client {
-	if strings.TrimSpace(cfg.LLMAPIKey) == "" {
-		return nil
-	}
-	if b.catalog != nil {
-		b.catalog.SetProxyURL(cfg.ProxyURL)
-	}
-	return llm.NewAdapterFromSettingsWithCatalog(cfg, b.catalog)
-}
-
-func (b *RealBackend) getOrCreateAgent(
-	sessionID string,
-	llmClient llm.Client,
-	cfg contracts.Settings,
-	llmConfigured bool,
-	fresh bool,
-) *agentloop.Agent {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !fresh {
-		if existing, ok := b.agents[sessionID]; ok {
-			return existing
-		}
-	}
-	toolset := &realMediaToolset{
-		backend:  b,
-		settings: cfg,
-	}
-	searchClient := search.NewClientFromSettings(cfg)
-	ag := agentloop.NewAgent(llmClient, toolset, agentloop.AgentConfig{
-		MaxTurns:        10,
-		CookieBrowser:   cfg.CookieBrowser,
-		CookieFile:      cfg.CookieFile,
-		ASREngine:       cfg.ASREngine,
-		OutputLang:      cfg.OutputLanguage,
-		Model:           cfg.LLMModel,
-		ReasoningEffort: cfg.LLMReasoningEffort,
-		LLMConfigured:   llmConfigured,
-		Search:          searchClient,
-	})
-	b.agents[sessionID] = ag
-	return ag
-}
-
-func (b *RealBackend) ExportArtifact(session contracts.Session, format string, destPath string) (string, error) {
-	var content string
-	ext := ".md"
+func (b *RealBackend) ExportArtifact(session contracts.Session, format, destPath string) (string, error) {
+	var content, ext string
 	switch strings.ToLower(strings.TrimSpace(format)) {
 	case "txt", "text":
 		content = pipeline.ExportPlainText(&session)
 		ext = ".txt"
 	default:
 		content = pipeline.ExportMarkdown(&session)
+		ext = ".md"
 	}
 	if destPath == "" {
-		dir, err := b.store.EnsureArtifactDir(session.ID)
-		if err != nil {
-			return "", err
+		baseDir := ""
+		if b.dirs.DataDir != "" {
+			baseDir = filepath.Join(b.dirs.DataDir, "exports")
+		} else {
+			baseDir = os.TempDir()
 		}
-		destPath = filepath.Join(dir, "export"+ext)
+		_ = os.MkdirAll(baseDir, 0o700)
+		destPath = filepath.Join(baseDir, fmt.Sprintf("%s%s", sanitizeFilename(session.Title), ext))
 	}
-	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(destPath, []byte(content), 0o644); err != nil {
+	if err := store.WriteFileAtomic(destPath, []byte(content), 0o644); err != nil {
 		return "", err
 	}
 	return destPath, nil
 }
 
 func (b *RealBackend) OpenFolder(path string) error {
-	if path == "" {
-		path = b.dirs.ArtifactsDir
+	if strings.TrimSpace(path) == "" {
+		return errors.New("folder path is empty")
 	}
 	return openFolderNative(path)
 }
 
-func (b *RealBackend) saveTrace(
-	runID, sessionID string,
-	cfg contracts.Settings,
-	started time.Time,
-	prefixHash, status string,
-	ledger *runtimekit.ToolLedger,
-	errClass runtimekit.ErrorClass,
-) {
-	ended := time.Now().UTC()
-	tr := runtimekit.RunTrace{
-		SchemaVersion:    runtimekit.TraceSchemaVersion,
-		RunID:            runID,
-		SessionID:        sessionID,
-		Backend:          cfg.AgentBackend,
-		Model:            cfg.LLMModel,
-		StartedAt:        started,
-		EndedAt:          &ended,
-		SystemPrefixHash: prefixHash,
-		Status:           status,
-		Ledger:           ledger.Entries(),
-		ErrorClass:       errClass,
-	}
-	_, _ = runtimekit.SaveTrace(b.dirs.TracesDir, tr)
-}
-
 type realMediaToolset struct {
-	backend  *RealBackend
-	settings contracts.Settings
+	backend *RealBackend
 }
 
 func (t *realMediaToolset) ytdlpOpts(lang, cookieBrowser, cookieFile string) media.YTDLPOptions {
+	cfg := t.backend.currentSettings()
 	if cookieBrowser == "" {
-		cookieBrowser = t.settings.CookieBrowser
+		cookieBrowser = cfg.CookieBrowser
 	}
 	if cookieFile == "" {
-		cookieFile = t.settings.CookieFile
+		cookieFile = cfg.CookieFile
 	}
 	var langs []string
 	if lang != "" {
@@ -801,24 +847,24 @@ func (t *realMediaToolset) ytdlpOpts(lang, cookieBrowser, cookieFile string) med
 	return media.YTDLPOptions{
 		CookieBrowser:  cookieBrowser,
 		CookieFile:     cookieFile,
-		ProxyURL:       t.settings.ProxyURL,
+		ProxyURL:       cfg.ProxyURL,
 		PreferredLangs: langs,
 	}
 }
 
-func (t *realMediaToolset) ProbeURL(ctx context.Context, rawURL, cookieBrowser, cookieFile string) (agentloop.ProbeSummary, error) {
+func (t *realMediaToolset) ProbeURL(ctx context.Context, rawURL, cookieBrowser, cookieFile string) (mediamcp.ProbeSummary, error) {
 	pr, err := t.backend.media.ProbeURL(ctx, rawURL, t.ytdlpOpts("", cookieBrowser, cookieFile))
 	if err != nil {
 		var me *media.MediaError
 		if errors.As(err, &me) && me.Kind == media.ErrKindNeedCookie {
-			return agentloop.ProbeSummary{
+			return mediamcp.ProbeSummary{
 				URL:        rawURL,
 				Platform:   me.Platform,
 				NeedCookie: true,
 				Note:       me.Message,
-			}, err
+			}, nil
 		}
-		return agentloop.ProbeSummary{URL: rawURL}, err
+		return mediamcp.ProbeSummary{URL: rawURL}, err
 	}
 	var manuals, autos []string
 	for _, s := range pr.ManualSubtitles {
@@ -827,7 +873,7 @@ func (t *realMediaToolset) ProbeURL(ctx context.Context, rawURL, cookieBrowser, 
 	for _, s := range pr.AutoSubtitles {
 		autos = append(autos, s.Lang)
 	}
-	return agentloop.ProbeSummary{
+	return mediamcp.ProbeSummary{
 		URL:           pr.URL,
 		Platform:      pr.Platform,
 		Title:         pr.Title,
@@ -904,11 +950,6 @@ func (t *realMediaToolset) TranscribeLocal(ctx context.Context, inputPath, langH
 		if _, err := t.backend.models.Ensure(ctx, modelID, cfg.ModelMirror, nil); err != nil {
 			if ctx.Err() == nil && spec.ModelScopeURL == "" && modelID != asr.ModelLargeV3TurboQ5 {
 				if _, fbErr := t.backend.models.Ensure(ctx, asr.ModelLargeV3TurboQ5, cfg.ModelMirror, nil); fbErr == nil {
-					_ = t.backend.diag.Warn("asr", "model_mirror_fallback_to_turbo", "", map[string]any{
-						"requested_model": modelID,
-						"fallback_model":  asr.ModelLargeV3TurboQ5,
-						"error":           err.Error(),
-					})
 					modelID = asr.ModelLargeV3TurboQ5
 				} else {
 					return nil, err
@@ -1011,29 +1052,6 @@ func (t *realMediaToolset) ReadTextFile(path string) (*contracts.TranscriptBundl
 	return media.ExtractTextFile(path)
 }
 
-func recordLedgerEvent(ledger *runtimekit.ToolLedger, ev contracts.ToolEvent) {
-	if ev.ID == "" {
-		return
-	}
-	tainted := ev.Name == "probe_url" ||
-		ev.Name == "fetch_subtitles" ||
-		ev.Name == "run_ytdlp_custom" ||
-		ev.Name == "run_custom_ytdlp" ||
-		ev.Name == "web_search" ||
-		ev.Name == "web_batch_search" ||
-		ev.Name == "web_extract"
-	if _, ok := ledger.Get(ev.ID); !ok {
-		_ = ledger.RecordPending(ev.ID, ev.Name, runtimekit.ClassifyToolAccess(ev.Name), tainted, ev.ArgsJSON)
-		_ = ledger.MarkRunning(ev.ID)
-	}
-	switch ev.State {
-	case contracts.ToolDone:
-		_ = ledger.MarkDone(ev.ID, ev.Summary)
-	case contracts.ToolFailed:
-		_ = ledger.MarkFailed(ev.ID, ev.Error)
-	}
-}
-
 func isNativeModelManagedEngine(engineID string) bool {
 	switch engineID {
 	case asr.EngineMacOSWhisperCoreML, asr.EngineWindowsWhisperVulkan, asr.EngineWindowsWhisperCUDA:
@@ -1062,10 +1080,4 @@ func shouldAutoEnsureCrispASR(cfg contracts.Settings, engineID, toolsDir, models
 		}
 	}
 	return false
-}
-
-func newRunID() string {
-	var b [6]byte
-	_, _ = rand.Read(b[:])
-	return fmt.Sprintf("run-%d-%s", time.Now().Unix(), hex.EncodeToString(b[:]))
 }

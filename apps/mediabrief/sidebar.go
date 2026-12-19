@@ -352,114 +352,190 @@ func (a *AppState) sidebarSessionRow(cx *core.Scope, colors ThemeTokens, sess co
 func (a *AppState) sidebarFooter(cx *core.Scope) []core.Node {
 	colors := themeOf(cx)
 
-	return []core.Node{
-		region(cx, func() string {
+	themeIcon := func() *core.SVG {
+		a.track()
+		switch a.settings.Theme {
+		case "light":
+			return lucide.Moon()
+		case "system":
+			return lucide.Monitor()
+		default:
+			return lucide.Sun()
+		}
+	}
+
+	agentRow := base.Button{
+		TestID: "sidebar-agent-status",
+		LabelFunc: func() string {
 			a.track()
-			badge, ready := a.activeASRStatus()
-			return fmt.Sprintf("%v|%s|%s|%s|%v", a.showingSettings, a.settings.Theme, a.settings.UILanguage, badge, ready)
-		}, func(cx *core.Scope) core.Node {
-			asrBadge, asrReady := a.activeASRStatus()
-
-			themeIcon := func() *core.SVG {
-				switch a.settings.Theme {
-				case "light":
-					return lucide.Moon()
-				case "system":
-					return lucide.Monitor()
-				default:
-					return lucide.Sun()
-				}
+			badge, _ := a.activeAgentStatus()
+			return badge
+		},
+		OnPress: func(core.PressEvent) { a.openSettingsAt("model") },
+		Style: core.Style{
+			Direction:    core.Row,
+			AlignItems:   core.AlignCenter,
+			Gap:          6,
+			Height:       core.Pt(24),
+			Padding:      core.Symmetric(0, 6),
+			CornerRadius: radiusControl,
+		},
+		StyleFunc: func() core.Style {
+			return core.Style{
+				Background: core.RGBA(0, 0),
+				Hover:      &core.Style{Background: ui.Alpha(colors.Text(), 0.08)},
 			}
-
-			return core.View{
+		},
+		Children: []core.Node{
+			core.View{
+				TestID: "sidebar-agent-dot",
 				Style: core.Style{
-					Direction:  core.Row,
-					AlignItems: core.AlignCenter,
-					Gap:        4,
-					FlexGrow:   1,
+					Width:        core.Pt(7),
+					Height:       core.Pt(7),
+					CornerRadius: radiusPill,
+					FlexShrink:   core.NoShrink,
+				},
+				StyleFunc: func() core.Style {
+					a.track()
+					if _, ready := a.activeAgentStatus(); ready {
+						return core.Style{Background: colors.Success()}
+					}
+					return core.Style{Background: colors.Accent()}
+				},
+			},
+			core.Text{
+				ContentFunc: func() string {
+					a.track()
+					badge, _ := a.activeAgentStatus()
+					return badge
+				},
+				MaxLines: 1,
+				Style: core.Style{
+					FontSize:   11,
+					FontWeight: ui.Medium,
 					FlexShrink: core.Shrink(1),
 					MinWidth:   core.Pt(0),
 				},
+				StyleFunc: func() core.Style {
+					return core.Style{Color: colors.TextMuted()}
+				},
+			},
+		},
+	}
+
+	bottomRow := core.View{
+		Style: core.Style{
+			Direction:  core.Row,
+			AlignItems: core.AlignCenter,
+			Gap:        4,
+			Width:      core.Pct(100),
+			MinWidth:   core.Pt(0),
+		},
+		Children: []core.Node{
+			base.Button{
+				TestID: "sidebar-asr-status",
+				LabelFunc: func() string {
+					a.track()
+					badge, _ := a.activeASRStatus()
+					return badge
+				},
+				OnPress: func(core.PressEvent) { a.openSettingsAt("asr") },
+				Style: core.Style{
+					Direction:    core.Row,
+					AlignItems:   core.AlignCenter,
+					Gap:          6,
+					Height:       core.Pt(26),
+					Padding:      core.Symmetric(0, 6),
+					CornerRadius: radiusControl,
+					FlexShrink:   core.Shrink(1),
+					MinWidth:     core.Pt(0),
+				},
+				StyleFunc: func() core.Style {
+					return core.Style{
+						Background: core.RGBA(0, 0),
+						Hover:      &core.Style{Background: ui.Alpha(colors.Text(), 0.08)},
+						Active:     &core.Style{Background: ui.Alpha(colors.Text(), 0.14)},
+					}
+				},
 				Children: []core.Node{
-					base.Button{
-						TestID:  "sidebar-asr-status",
-						Label:   asrBadge,
-						OnPress: func(core.PressEvent) { a.openSettingsAt("asr") },
+					core.View{
+						TestID: "sidebar-asr-dot",
 						Style: core.Style{
-							Direction:    core.Row,
-							AlignItems:   core.AlignCenter,
-							Gap:          6,
-							Height:       core.Pt(28),
-							Padding:      core.Symmetric(0, 6),
-							CornerRadius: radiusControl,
-							FlexShrink:   core.Shrink(1),
-							MinWidth:     core.Pt(0),
+							Width:        core.Pt(7),
+							Height:       core.Pt(7),
+							CornerRadius: radiusPill,
+							FlexShrink:   core.NoShrink,
 						},
 						StyleFunc: func() core.Style {
-							return core.Style{
-								Background: core.RGBA(0, 0),
-								Hover:      &core.Style{Background: ui.Alpha(colors.Text(), 0.08)},
-								Active:     &core.Style{Background: ui.Alpha(colors.Text(), 0.14)},
-							}
-						},
-						Children: []core.Node{
-							core.View{
-								TestID: "sidebar-asr-dot",
-								Style: core.Style{
-									Width:        core.Pt(7),
-									Height:       core.Pt(7),
-									CornerRadius: radiusPill,
-									FlexShrink:   core.NoShrink,
-								},
-								StyleFunc: func() core.Style {
-									if asrReady {
-										return core.Style{Background: colors.Success()}
-									}
-									return core.Style{Background: colors.Accent()}
-								},
-							},
-							core.Text{
-								Content:  asrBadge,
-								MaxLines: 1,
-								Style: core.Style{
-									FontSize:   11,
-									FontWeight: ui.Medium,
-									FlexShrink: core.Shrink(1),
-									MinWidth:   core.Pt(0),
-								},
-								StyleFunc: func() core.Style {
-									return core.Style{Color: colors.TextMuted()}
-								},
-							},
-						},
-					},
-					ui.Spacer{},
-					ui.IconButton{
-						Icon:     lucide.Settings,
-						Label:    a.tr("设置", "Settings"),
-						Shortcut: "mod+,",
-						TestID:   "open-settings-btn",
-						Size:     28,
-						IconSize: 15,
-						Tint:     colors.TextMuted,
-						Selected: func() bool {
 							a.track()
-							return a.showingSettings
+							if _, ready := a.activeASRStatus(); ready {
+								return core.Style{Background: colors.Success()}
+							}
+							return core.Style{Background: colors.Accent()}
 						},
-						OnPress: a.openSettings,
 					},
-					ui.IconButton{
-						Icon:     themeIcon,
-						Label:    a.tr("切换外观", "Toggle Appearance"),
-						TestID:   "theme-toggle-btn",
-						Size:     28,
-						IconSize: 15,
-						Tint:     colors.TextMuted,
-						OnPress:  a.toggleTheme,
+					core.Text{
+						ContentFunc: func() string {
+							a.track()
+							badge, _ := a.activeASRStatus()
+							return badge
+						},
+						MaxLines: 1,
+						Style: core.Style{
+							FontSize:   11,
+							FontWeight: ui.Medium,
+							FlexShrink: core.Shrink(1),
+							MinWidth:   core.Pt(0),
+						},
+						StyleFunc: func() core.Style {
+							return core.Style{Color: colors.TextMuted()}
+						},
 					},
 				},
-			}
-		}),
+			},
+			ui.Spacer{},
+			ui.IconButton{
+				Icon: lucide.Settings,
+				LabelFunc: func() string {
+					a.track()
+					return a.tr("设置", "Settings")
+				},
+				Shortcut: "mod+,",
+				TestID:   "open-settings-btn",
+				Size:     28,
+				IconSize: 15,
+				Tint:     colors.TextMuted,
+				Selected: func() bool {
+					a.track()
+					return a.showingSettings
+				},
+				OnPress: a.openSettings,
+			},
+			ui.IconButton{
+				Icon: themeIcon,
+				LabelFunc: func() string {
+					a.track()
+					return a.tr("切换外观", "Toggle Appearance")
+				},
+				TestID:   "theme-toggle-btn",
+				Size:     28,
+				IconSize: 15,
+				Tint:     colors.TextMuted,
+				OnPress:  a.toggleTheme,
+			},
+		},
+	}
+
+	return []core.Node{
+		core.View{
+			Style: core.Style{
+				Gap:        2,
+				FlexGrow:   1,
+				FlexShrink: core.Shrink(1),
+				MinWidth:   core.Pt(0),
+			},
+			Children: []core.Node{agentRow, bottomRow},
+		},
 	}
 }
 
