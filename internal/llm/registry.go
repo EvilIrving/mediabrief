@@ -9,24 +9,26 @@ import (
 
 var builtInProviders = []contracts.LLMProviderSpec{
 	{
-		ID:           "deepseek",
-		NameZH:       "DeepSeek",
-		NameEN:       "DeepSeek",
-		Region:       "cn",
-		Protocol:     "openai",
-		BaseURL:      "https://api.deepseek.com/v1",
-		DefaultModel: "deepseek-flash",
-		Models:       []string{"deepseek-flash", "deepseek-v4-pro"},
+		ID:            "deepseek",
+		NameZH:        "DeepSeek",
+		NameEN:        "DeepSeek",
+		Region:        "cn",
+		Protocol:      "openai",
+		BaseURL:       "https://api.deepseek.com/v1",
+		DefaultModel:  "deepseek-flash",
+		Models:        []string{"deepseek-flash", "deepseek-v4-pro"},
+		ModelsDevKeys: []string{"deepseek"},
 	},
 	{
-		ID:           "qwen",
-		NameZH:       "通义千问",
-		NameEN:       "Qwen",
-		Region:       "cn",
-		Protocol:     "openai",
-		BaseURL:      "https://dashscope.aliyuncs.com/compatible-mode/v1",
-		DefaultModel: "qwen-plus",
-		Models:       []string{"qwen-plus", "qwen4-max", "qwen3.7-plus", "qwen3.8-flash"},
+		ID:            "qwen",
+		NameZH:        "通义千问",
+		NameEN:        "Qwen",
+		Region:        "cn",
+		Protocol:      "openai",
+		BaseURL:       "https://dashscope.aliyuncs.com/compatible-mode/v1",
+		DefaultModel:  "qwen4-max",
+		Models:        []string{"qwen4-max", "qwen4-35b-a3b", "qwen3.8-flash", "qwen3.7-plus"},
+		ModelsDevKeys: []string{"alibaba-cn", "alibaba"},
 	},
 	{
 		ID:           "doubao",
@@ -42,86 +44,95 @@ var builtInProviders = []contracts.LLMProviderSpec{
 			"doubao-seed-2-1-pro-260915",
 			"doubao-seed-2-1-lite-260915",
 		},
+		ModelsDevKeys: []string{"volcengine"},
 	},
 	{
-		ID:           "zhipu",
-		NameZH:       "智谱 GLM",
-		NameEN:       "Zhipu GLM",
-		Region:       "cn",
-		Protocol:     "openai",
-		BaseURL:      "https://open.bigmodel.cn/api/paas/v4",
-		DefaultModel: "glm-5.4",
-		Models:       []string{"glm-5.4", "glm-5.3", "glm-5.3-flash"},
+		ID:            "zhipu",
+		NameZH:        "智谱 GLM",
+		NameEN:        "Zhipu GLM",
+		Region:        "cn",
+		Protocol:      "openai",
+		BaseURL:       "https://open.bigmodel.cn/api/paas/v4",
+		DefaultModel:  "glm-5.4",
+		Models:        []string{"glm-5.4", "glm-5.3", "glm-5.3-flash"},
+		ModelsDevKeys: []string{"zhipuai"},
 	},
 	{
-		ID:           "kimi",
-		NameZH:       "Kimi",
-		NameEN:       "Kimi",
-		Region:       "cn",
-		Protocol:     "openai",
-		BaseURL:      "https://api.moonshot.cn/v1",
-		DefaultModel: "kimi-k3.1-pro",
-		Models:       []string{"kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3"},
+		ID:            "kimi",
+		NameZH:        "Kimi",
+		NameEN:        "Kimi",
+		Region:        "cn",
+		Protocol:      "openai",
+		BaseURL:       "https://api.moonshot.cn/v1",
+		DefaultModel:  "kimi-k3.1-pro",
+		Models:        []string{"kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3"},
+		ModelsDevKeys: []string{"moonshotai-cn", "moonshotai"},
 	},
 	{
-		ID:           "minimax",
-		NameZH:       "MiniMax",
-		NameEN:       "MiniMax",
-		Region:       "cn",
-		Protocol:     "openai",
-		BaseURL:      "https://api.minimaxi.com/v1",
-		DefaultModel: "MiniMax-M4",
-		Models:       []string{"MiniMax-M4", "MiniMax-M4-Highspeed", "MiniMax-M3.1-Flash"},
+		ID:            "minimax",
+		NameZH:        "MiniMax",
+		NameEN:        "MiniMax",
+		Region:        "cn",
+		Protocol:      "openai",
+		BaseURL:       "https://api.minimaxi.com/v1",
+		DefaultModel:  "MiniMax-M4",
+		Models:        []string{"MiniMax-M4", "MiniMax-M4-Highspeed", "MiniMax-M3.1-Flash"},
+		ModelsDevKeys: []string{"minimax-cn", "minimax"},
 	},
 	{
-		ID:           "openai",
-		NameZH:       "OpenAI",
-		NameEN:       "OpenAI",
-		Region:       "global",
-		Protocol:     "openai",
-		BaseURL:      "https://api.openai.com/v1",
-		DefaultModel: "gpt-6.1-sol",
-		Models:       []string{"gpt-6.1-sol", "gpt-6.3-astra", "gpt-6-luna"},
+		ID:            "openai",
+		NameZH:        "OpenAI",
+		NameEN:        "OpenAI",
+		Region:        "global",
+		Protocol:      "openai",
+		BaseURL:       "https://api.openai.com/v1",
+		DefaultModel:  "gpt-6.1-sol",
+		Models:        []string{"gpt-6.1-sol", "gpt-6.3-astra", "gpt-6-luna"},
+		ModelsDevKeys: []string{"openai"},
 	},
 	{
-		ID:           "anthropic",
-		NameZH:       "Anthropic",
-		NameEN:       "Anthropic",
-		Region:       "global",
-		Protocol:     "anthropic",
-		BaseURL:      "https://api.anthropic.com",
-		DefaultModel: "claude-sonnet-5-5",
-		Models:       []string{"claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2"},
+		ID:            "anthropic",
+		NameZH:        "Anthropic",
+		NameEN:        "Anthropic",
+		Region:        "global",
+		Protocol:      "anthropic",
+		BaseURL:       "https://api.anthropic.com",
+		DefaultModel:  "claude-sonnet-5-5",
+		Models:        []string{"claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-fable-5-2"},
+		ModelsDevKeys: []string{"anthropic"},
 	},
 	{
-		ID:           "gemini",
-		NameZH:       "Google Gemini",
-		NameEN:       "Google Gemini",
-		Region:       "global",
-		Protocol:     "gemini",
-		BaseURL:      "https://generativelanguage.googleapis.com/v1beta",
-		DefaultModel: "gemini-4-hydrogen",
-		Models:       []string{"gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite"},
+		ID:            "gemini",
+		NameZH:        "Google Gemini",
+		NameEN:        "Google Gemini",
+		Region:        "global",
+		Protocol:      "gemini",
+		BaseURL:       "https://generativelanguage.googleapis.com/v1beta",
+		DefaultModel:  "gemini-4-hydrogen",
+		Models:        []string{"gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.5-flash-lite"},
+		ModelsDevKeys: []string{"google"},
 	},
 	{
-		ID:           "xai",
-		NameZH:       "xAI Grok",
-		NameEN:       "xAI Grok",
-		Region:       "global",
-		Protocol:     "openai",
-		BaseURL:      "https://api.x.ai/v1",
-		DefaultModel: "grok-4.7",
-		Models:       []string{"grok-4.7", "grok-4.3", "grok-4.20-0309-reasoning"},
+		ID:            "xai",
+		NameZH:        "xAI Grok",
+		NameEN:        "xAI Grok",
+		Region:        "global",
+		Protocol:      "openai",
+		BaseURL:       "https://api.x.ai/v1",
+		DefaultModel:  "grok-4.7",
+		Models:        []string{"grok-4.7", "grok-4.3", "grok-4.20-0309-reasoning"},
+		ModelsDevKeys: []string{"xai"},
 	},
 	{
-		ID:           "mistral",
-		NameZH:       "Mistral",
-		NameEN:       "Mistral",
-		Region:       "global",
-		Protocol:     "openai",
-		BaseURL:      "https://api.mistral.ai/v1",
-		DefaultModel: "mistral-large-latest",
-		Models:       []string{"mistral-large-latest", "mistral-medium-latest", "mistral-small-latest", "codestral-latest"},
+		ID:            "mistral",
+		NameZH:        "Mistral",
+		NameEN:        "Mistral",
+		Region:        "global",
+		Protocol:      "openai",
+		BaseURL:       "https://api.mistral.ai/v1",
+		DefaultModel:  "mistral-large-latest",
+		Models:        []string{"mistral-large-latest", "mistral-5-flash", "mistral-5-nano", "mistral-small-latest"},
+		ModelsDevKeys: []string{"mistral"},
 	},
 }
 
@@ -129,10 +140,14 @@ func cloneProviderSpec(p contracts.LLMProviderSpec) contracts.LLMProviderSpec {
 	models := make([]string, len(p.Models))
 	copy(models, p.Models)
 	p.Models = models
+	if len(p.ModelsDevKeys) > 0 {
+		keys := make([]string, len(p.ModelsDevKeys))
+		copy(keys, p.ModelsDevKeys)
+		p.ModelsDevKeys = keys
+	}
 	return p
 }
 
-// Providers returns a deep copy of all built-in domestic and global LLM provider presets.
 func Providers() []contracts.LLMProviderSpec {
 	out := make([]contracts.LLMProviderSpec, len(builtInProviders))
 	for i, p := range builtInProviders {
@@ -141,7 +156,6 @@ func Providers() []contracts.LLMProviderSpec {
 	return out
 }
 
-// ProvidersByRegion returns all built-in providers for region ("cn" or "global").
 func ProvidersByRegion(region string) []contracts.LLMProviderSpec {
 	target := strings.ToLower(strings.TrimSpace(region))
 	var out []contracts.LLMProviderSpec
@@ -153,7 +167,6 @@ func ProvidersByRegion(region string) []contracts.LLMProviderSpec {
 	return out
 }
 
-// ProviderByID looks up a built-in provider preset by case-insensitive ID.
 func ProviderByID(id string) (contracts.LLMProviderSpec, bool) {
 	target := strings.ToLower(strings.TrimSpace(id))
 	if target == "" {
@@ -167,8 +180,6 @@ func ProviderByID(id string) (contracts.LLMProviderSpec, bool) {
 	return contracts.LLMProviderSpec{}, false
 }
 
-// DetectProviderID infers the built-in provider ID from protocol and baseURL,
-// recognizing official domestic and international endpoints, or returns "custom".
 func DetectProviderID(protocol, baseURL string) string {
 	proto := strings.ToLower(strings.TrimSpace(protocol))
 	raw := strings.TrimSpace(baseURL)
@@ -237,7 +248,6 @@ func DetectProviderID(protocol, baseURL string) string {
 	}
 }
 
-// DefaultBaseURLForProtocol returns the canonical base URL for a wire protocol.
 func DefaultBaseURLForProtocol(protocol string) string {
 	switch strings.ToLower(strings.TrimSpace(protocol)) {
 	case "anthropic":
@@ -249,7 +259,6 @@ func DefaultBaseURLForProtocol(protocol string) string {
 	}
 }
 
-// DefaultModelForProtocol returns the canonical 2026 default model for a wire protocol.
 func DefaultModelForProtocol(protocol string) string {
 	switch strings.ToLower(strings.TrimSpace(protocol)) {
 	case "anthropic":
@@ -261,8 +270,6 @@ func DefaultModelForProtocol(protocol string) string {
 	}
 }
 
-// NormalizeSettings canonicalizes LLMProvider, LLMProtocol, LLMBaseURL, and LLMModel
-// on cfg, filling omitted fields from the matching built-in provider or protocol defaults.
 func NormalizeSettings(cfg *contracts.Settings) {
 	if cfg == nil {
 		return
@@ -271,6 +278,7 @@ func NormalizeSettings(cfg *contracts.Settings) {
 	cfg.LLMProtocol = strings.ToLower(strings.TrimSpace(cfg.LLMProtocol))
 	cfg.LLMBaseURL = strings.TrimSpace(cfg.LLMBaseURL)
 	cfg.LLMModel = strings.TrimSpace(cfg.LLMModel)
+	cfg.LLMReasoningEffort = normalizeReasoningEffort(cfg.LLMReasoningEffort)
 
 	if cfg.LLMProvider == "" {
 		if cfg.LLMProtocol == "" && cfg.LLMBaseURL == "" {
@@ -337,11 +345,10 @@ func normalizeBaseURLKey(raw string) string {
 	return strings.TrimRight(strings.ToLower(strings.TrimSpace(raw)), "/")
 }
 
-// IsPresetBaseURL reports whether raw is empty or matches a built-in provider's official BaseURL.
 func IsPresetBaseURL(raw string) bool {
 	norm := normalizeBaseURLKey(raw)
 	if norm == "" {
-		return true
+		return false
 	}
 	for _, p := range builtInProviders {
 		if norm == normalizeBaseURLKey(p.BaseURL) {
@@ -356,11 +363,10 @@ func IsPresetBaseURL(raw string) bool {
 	return false
 }
 
-// IsPresetModel reports whether raw is empty or matches a built-in provider's preset model ID.
 func IsPresetModel(raw string) bool {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return true
+		return false
 	}
 	for _, p := range builtInProviders {
 		if strings.EqualFold(trimmed, p.DefaultModel) {
@@ -373,4 +379,12 @@ func IsPresetModel(raw string) bool {
 		}
 	}
 	return false
+}
+
+func normalizeReasoningEffort(raw string) string {
+	effort := strings.ToLower(strings.TrimSpace(raw))
+	if effort == "auto" || effort == "default" {
+		return ""
+	}
+	return effort
 }

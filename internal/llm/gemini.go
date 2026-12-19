@@ -70,9 +70,14 @@ type geminiFunctionDecl struct {
 	Parameters  any    `json:"parameters,omitempty"`
 }
 
+type geminiThinkingConfig struct {
+	ThinkingLevel string `json:"thinkingLevel,omitempty"`
+}
+
 type geminiGenerationConfig struct {
-	MaxOutputTokens int      `json:"maxOutputTokens,omitempty"`
-	Temperature     *float64 `json:"temperature,omitempty"`
+	MaxOutputTokens int                   `json:"maxOutputTokens,omitempty"`
+	Temperature     *float64              `json:"temperature,omitempty"`
+	ThinkingConfig  *geminiThinkingConfig `json:"thinkingConfig,omitempty"`
 }
 
 func cleanGeminiSchema(v any) any {
@@ -196,10 +201,15 @@ func (a *HTTPAdapter) doGeminiStreamChat(ctx context.Context, req ChatRequest, o
 		}
 		payload.Tools = []geminiToolDeclarations{{FunctionDeclarations: decls}}
 	}
-	if req.MaxTokens > 0 || req.Temperature != nil {
+	if req.MaxTokens > 0 || req.Temperature != nil || req.ReasoningEffort != "" {
 		payload.GenerationConfig = &geminiGenerationConfig{
 			MaxOutputTokens: req.MaxTokens,
 			Temperature:     req.Temperature,
+		}
+		if req.ReasoningEffort != "" {
+			payload.GenerationConfig.ThinkingConfig = &geminiThinkingConfig{
+				ThinkingLevel: strings.ToUpper(req.ReasoningEffort),
+			}
 		}
 	}
 
@@ -427,7 +437,7 @@ func (a *HTTPAdapter) doGeminiPing(ctx context.Context) (PingResult, time.Durati
 
 	var filtered []contracts.LLMModelInfo
 	if rawModels, err := decodeGeminiModelList(body); err == nil {
-		filtered = FilterLatestGenerationModels(a.cfg.Provider, rawModels, a.nowTime())
+		filtered = a.catalog().FilterAndEnrichModels(a.cfg.Provider, rawModels, a.nowTime())
 	}
 	return PingResult{
 		StatusCode: resp.StatusCode,
@@ -466,7 +476,7 @@ func (a *HTTPAdapter) fetchGeminiModels(ctx context.Context, pageSize int) ([]co
 	if err != nil {
 		return nil, 0, fmt.Errorf("decode Gemini models response: %w", err)
 	}
-	return FilterLatestGenerationModels(a.cfg.Provider, rawModels, a.nowTime()), 0, nil
+	return a.catalog().FilterAndEnrichModels(a.cfg.Provider, rawModels, a.nowTime()), 0, nil
 }
 
 func decodeGeminiModelList(body []byte) ([]contracts.LLMModelInfo, error) {

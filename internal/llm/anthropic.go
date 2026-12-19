@@ -55,14 +55,19 @@ type anthropicToolSpec struct {
 	InputSchema map[string]any `json:"input_schema"`
 }
 
+type anthropicOutputConfig struct {
+	Effort string `json:"effort,omitempty"`
+}
+
 type anthropicRequest struct {
-	Model       string              `json:"model"`
-	MaxTokens   int                 `json:"max_tokens"`
-	System      string              `json:"system,omitempty"`
-	Messages    []anthropicMessage  `json:"messages"`
-	Tools       []anthropicToolSpec `json:"tools,omitempty"`
-	Stream      bool                `json:"stream"`
-	Temperature *float64            `json:"temperature,omitempty"`
+	Model        string                 `json:"model"`
+	MaxTokens    int                    `json:"max_tokens"`
+	System       string                 `json:"system,omitempty"`
+	Messages     []anthropicMessage     `json:"messages"`
+	Tools        []anthropicToolSpec    `json:"tools,omitempty"`
+	Stream       bool                   `json:"stream"`
+	Temperature  *float64               `json:"temperature,omitempty"`
+	OutputConfig *anthropicOutputConfig `json:"output_config,omitempty"`
 }
 
 func (a *HTTPAdapter) setAnthropicHeaders(req *http.Request) {
@@ -173,6 +178,9 @@ func (a *HTTPAdapter) doAnthropicStreamChat(ctx context.Context, req ChatRequest
 		Stream:      true,
 		Temperature: req.Temperature,
 	}
+	if req.ReasoningEffort != "" {
+		payload.OutputConfig = &anthropicOutputConfig{Effort: req.ReasoningEffort}
+	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
 		return ChatResponse{}, 0, fmt.Errorf("encode Anthropic request: %w", err)
@@ -246,7 +254,6 @@ func parseAnthropicNonStream(r io.Reader, onDelta func(string)) (ChatResponse, e
 				Arguments: normalizeArgs(string(blk.Input)),
 			})
 		case "thinking", "redacted_thinking":
-			// Skip internal reasoning blocks from user-facing output.
 		}
 	}
 	return ChatResponse{
@@ -358,7 +365,6 @@ func parseAnthropicSSE(ctx context.Context, r io.Reader, onDelta func(string)) (
 								}
 								acc.args.WriteString(ev.Delta.PartialJSON)
 							case "thinking_delta", "signature_delta":
-								// Ignore internal extended-thinking deltas.
 							}
 						}
 					case "message_delta":
@@ -445,7 +451,7 @@ func (a *HTTPAdapter) doAnthropicListModels(ctx context.Context) ([]contracts.LL
 	if err != nil {
 		return nil, 0, fmt.Errorf("decode Anthropic models response: %w", err)
 	}
-	return FilterLatestGenerationModels(a.cfg.Provider, rawModels, a.nowTime()), 0, nil
+	return a.catalog().FilterAndEnrichModels(a.cfg.Provider, rawModels, a.nowTime()), 0, nil
 }
 
 func (a *HTTPAdapter) doAnthropicPing(ctx context.Context) (PingResult, time.Duration, error) {
@@ -473,7 +479,7 @@ func (a *HTTPAdapter) doAnthropicPing(ctx context.Context) (PingResult, time.Dur
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		var filtered []contracts.LLMModelInfo
 		if rawModels, err := decodeAnthropicModelList(body); err == nil {
-			filtered = FilterLatestGenerationModels(a.cfg.Provider, rawModels, a.nowTime())
+			filtered = a.catalog().FilterAndEnrichModels(a.cfg.Provider, rawModels, a.nowTime())
 		}
 		return PingResult{
 			StatusCode: resp.StatusCode,

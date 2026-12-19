@@ -83,12 +83,13 @@ type openAIFunctionSpec struct {
 }
 
 type openAIRequest struct {
-	Model       string           `json:"model"`
-	Messages    []openAIMessage  `json:"messages"`
-	Tools       []openAIToolSpec `json:"tools,omitempty"`
-	Stream      bool             `json:"stream"`
-	MaxTokens   int              `json:"max_tokens,omitempty"`
-	Temperature *float64         `json:"temperature,omitempty"`
+	Model           string           `json:"model"`
+	Messages        []openAIMessage  `json:"messages"`
+	Tools           []openAIToolSpec `json:"tools,omitempty"`
+	Stream          bool             `json:"stream"`
+	MaxTokens       int              `json:"max_tokens,omitempty"`
+	Temperature     *float64         `json:"temperature,omitempty"`
+	ReasoningEffort string           `json:"reasoning_effort,omitempty"`
 }
 
 func (a *HTTPAdapter) doOpenAIStreamChat(ctx context.Context, req ChatRequest, onDelta func(string)) (ChatResponse, time.Duration, error) {
@@ -134,12 +135,13 @@ func (a *HTTPAdapter) doOpenAIStreamChat(ctx context.Context, req ChatRequest, o
 	}
 
 	payload := openAIRequest{
-		Model:       req.Model,
-		Messages:    msgs,
-		Tools:       tools,
-		Stream:      true,
-		MaxTokens:   req.MaxTokens,
-		Temperature: req.Temperature,
+		Model:           req.Model,
+		Messages:        msgs,
+		Tools:           tools,
+		Stream:          true,
+		MaxTokens:       req.MaxTokens,
+		Temperature:     req.Temperature,
+		ReasoningEffort: req.ReasoningEffort,
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
@@ -365,7 +367,7 @@ func (a *HTTPAdapter) doOpenAIListModels(ctx context.Context) ([]contracts.LLMMo
 	if err != nil {
 		return nil, 0, fmt.Errorf("decode OpenAI models response: %w", err)
 	}
-	return FilterLatestGenerationModels(a.cfg.Provider, rawModels, a.nowTime()), 0, nil
+	return a.catalog().FilterAndEnrichModels(a.cfg.Provider, rawModels, a.nowTime()), 0, nil
 }
 
 func (a *HTTPAdapter) doOpenAIPing(ctx context.Context) (PingResult, time.Duration, error) {
@@ -393,7 +395,7 @@ func (a *HTTPAdapter) doOpenAIPing(ctx context.Context) (PingResult, time.Durati
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		var filtered []contracts.LLMModelInfo
 		if rawModels, err := decodeOpenAIModelList(body); err == nil {
-			filtered = FilterLatestGenerationModels(a.cfg.Provider, rawModels, a.nowTime())
+			filtered = a.catalog().FilterAndEnrichModels(a.cfg.Provider, rawModels, a.nowTime())
 		}
 		return PingResult{
 			StatusCode: resp.StatusCode,

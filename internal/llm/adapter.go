@@ -15,21 +15,22 @@ import (
 	"github.com/EvilIrving/mediabrief/internal/contracts"
 )
 
-// Config configures a pure-Go multi-protocol LLM HTTPAdapter.
 type Config struct {
-	Provider       string
-	Protocol       string // "openai", "anthropic", "gemini"
-	BaseURL        string
-	APIKey         string
-	Model          string
-	ProxyURL       string
-	HTTPClient     *http.Client
-	MaxRetries     int           // defaults to 2 (3 total attempts) on 429/5xx
-	RetryBaseDelay time.Duration // defaults to 400ms
-	Now            func() time.Time
+	Provider        string
+	Protocol        string
+	BaseURL         string
+	APIKey          string
+	Model           string
+	ReasoningEffort string
+	ProxyURL        string
+	HTTPClient      *http.Client
+	MaxRetries      int
+	DisableRetries  bool
+	RetryBaseDelay  time.Duration
+	Now             func() time.Time
+	Catalog         *Catalog
 }
 
-// ToolCall represents a single model-requested tool invocation.
 type ToolCall struct {
 	ID               string `json:"id"`
 	Name             string `json:"name"`
@@ -37,46 +38,41 @@ type ToolCall struct {
 	ThoughtSignature string `json:"thought_signature,omitempty"`
 }
 
-// Message is a protocol-neutral chat turn message.
 type Message struct {
-	Role       string     `json:"role"` // "system", "user", "assistant", "tool"
+	Role       string     `json:"role"`
 	Content    string     `json:"content,omitempty"`
 	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
 	ToolCallID string     `json:"tool_call_id,omitempty"`
 	ToolName   string     `json:"tool_name,omitempty"`
 }
 
-// ToolSpec defines one function tool callable by the LLM.
 type ToolSpec struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
 	Parameters  map[string]any `json:"parameters"`
 }
 
-// ChatRequest describes one streaming LLM chat completion call.
 type ChatRequest struct {
-	Model       string
-	Messages    []Message
-	Tools       []ToolSpec
-	MaxTokens   int
-	Temperature *float64
+	Model           string
+	Messages        []Message
+	Tools           []ToolSpec
+	MaxTokens       int
+	Temperature     *float64
+	ReasoningEffort string
 }
 
-// ChatResponse aggregates streamed text and tool calls from one LLM turn.
 type ChatResponse struct {
 	Content      string
 	ToolCalls    []ToolCall
 	FinishReason string
 }
 
-// PingResult reports latency, HTTP status, and optional discovered models from Ping.
 type PingResult struct {
 	StatusCode int
 	Latency    time.Duration
 	Models     []contracts.LLMModelInfo
 }
 
-// Error is a sanitized, user-safe error returned by HTTPAdapter.
 type Error struct {
 	StatusCode int
 	Retryable  bool
@@ -87,35 +83,36 @@ func (e *Error) Error() string {
 	return e.Message
 }
 
-// Client is the narrow streaming chat interface consumed by agentloop and pipeline.
 type Client interface {
 	StreamChat(ctx context.Context, req ChatRequest, onDelta func(text string)) (ChatResponse, error)
 }
 
-// Adapter extends Client with provider metadata, live model discovery, and connectivity probes.
+type ModelResolver interface {
+	ResolveModel(modelID string) (contracts.LLMModelInfo, bool)
+}
+
 type Adapter interface {
 	Client
+	ModelResolver
 	ProviderID() string
 	Protocol() string
 	ListModels(ctx context.Context) ([]contracts.LLMModelInfo, error)
 	Ping(ctx context.Context) (PingResult, error)
 }
 
-// HTTPAdapter implements Adapter over standard net/http for OpenAI-compatible,
-// Anthropic Messages, and Google Gemini v1beta protocols.
 type HTTPAdapter struct {
 	cfg        Config
 	httpClient *http.Client
 	proxyErr   error
 }
 
-// NewAdapter constructs an HTTPAdapter from cfg.
 func NewAdapter(cfg Config) *HTTPAdapter {
 	cfg.Provider = strings.ToLower(strings.TrimSpace(cfg.Provider))
 	cfg.Protocol = strings.ToLower(strings.TrimSpace(cfg.Protocol))
 	cfg.BaseURL = strings.TrimSpace(cfg.BaseURL)
 	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
 	cfg.Model = strings.TrimSpace(cfg.Model)
+	cfg.ReasoningEffort = normalizeReasoningEffort(cfg.ReasoningEffort)
 	cfg.ProxyURL = strings.TrimSpace(cfg.ProxyURL)
 
 	if cfg.Provider == "" {
@@ -141,10 +138,10 @@ func NewAdapter(cfg Config) *HTTPAdapter {
 		cfg.BaseURL = DefaultBaseURLForProtocol(cfg.Protocol)
 	}
 
-	if cfg.MaxRetries == 0 {
-		cfg.MaxRetries = 2
-	} else if cfg.MaxRetries < 0 {
+	if cfg.DisableRetries || cfg.MaxRetries < 0 {
 		cfg.MaxRetries = 0
+	} else if cfg.MaxRetries == 0 {
+		cfg.MaxRetries = 2
 	}
 	if cfg.RetryBaseDelay <= 0 {
 		cfg.RetryBaseDelay = 400 * time.Millisecond
@@ -173,25 +170,43 @@ func NewAdapter(cfg Config) *HTTPAdapter {
 	}
 }
 
-// NewAdapterFromSettings constructs an HTTPAdapter from normalized contracts.Settings.
 func NewAdapterFromSettings(s contracts.Settings) *HTTPAdapter {
+	return NewAdapterFromSettingsWithCatalog(s, DefaultCatalog())
+}
+
+func NewAdapterFromSettingsWithCatalog(s contracts.Settings, cat *Catalog) *HTTPAdapter {
 	NormalizeSettings(&s)
 	return NewAdapter(Config{
-		Provider: s.LLMProvider,
-		Protocol: s.LLMProtocol,
-		BaseURL:  s.LLMBaseURL,
-		APIKey:   s.LLMAPIKey,
-		Model:    s.LLMModel,
-		ProxyURL: s.ProxyURL,
+		Provider:        s.LLMProvider,
+		Protocol:        s.LLMProtocol,
+		BaseURL:         s.LLMBaseURL,
+		APIKey:          s.LLMAPIKey,
+		Model:           s.LLMModel,
+		ReasoningEffort: s.LLMReasoningEffort,
+		ProxyURL:        s.ProxyURL,
+		Catalog:         cat,
 	})
 }
 
-// ProviderID returns the normalized provider identifier (for example "deepseek", "gemini", or "custom").
+func (a *HTTPAdapter) catalog() *Catalog {
+	if a != nil && a.cfg.Catalog != nil {
+		return a.cfg.Catalog
+	}
+	return DefaultCatalog()
+}
+
+func (a *HTTPAdapter) ResolveModel(modelID string) (contracts.LLMModelInfo, bool) {
+	target := strings.TrimSpace(modelID)
+	if target == "" {
+		target = a.fallbackModel()
+	}
+	return a.catalog().ResolveModel(a.cfg.Provider, target)
+}
+
 func (a *HTTPAdapter) ProviderID() string {
 	return a.cfg.Provider
 }
 
-// Protocol returns the active wire protocol ("openai", "anthropic", or "gemini").
 func (a *HTTPAdapter) Protocol() string {
 	return a.cfg.Protocol
 }
@@ -229,7 +244,6 @@ func (a *HTTPAdapter) checkPreconditions() error {
 	return nil
 }
 
-// StreamChat executes one streaming chat turn with automatic retry on transient 429/5xx errors.
 func (a *HTTPAdapter) StreamChat(ctx context.Context, req ChatRequest, onDelta func(text string)) (ChatResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -247,6 +261,8 @@ func (a *HTTPAdapter) StreamChat(ctx context.Context, req ChatRequest, onDelta f
 			Message:    "LLM model is not configured. Please choose a model in Settings.",
 		}
 	}
+	spec, known := a.ResolveModel(req.Model)
+	req = shapeChatRequest(req, a.cfg.ReasoningEffort, spec, known)
 
 	var out ChatResponse
 	err := a.runWithRetry(ctx, func() (bool, time.Duration, error) {
@@ -286,14 +302,66 @@ func (a *HTTPAdapter) StreamChat(ctx context.Context, req ChatRequest, onDelta f
 	return out, nil
 }
 
-// ListModels queries the upstream provider's online models endpoint and returns only
-// latest-generation (within 2 years) chat/reasoning models.
+func shapeChatRequest(req ChatRequest, defaultEffort string, spec contracts.LLMModelInfo, known bool) ChatRequest {
+	if known && !spec.SupportsTemperature {
+		req.Temperature = nil
+	}
+	if known && spec.MaxOutputTokens > 0 {
+		if req.MaxTokens <= 0 {
+			req.MaxTokens = min(8192, spec.MaxOutputTokens)
+		} else if req.MaxTokens > spec.MaxOutputTokens {
+			req.MaxTokens = spec.MaxOutputTokens
+		}
+	}
+	if known && !spec.ToolCall {
+		req.Tools = nil
+	}
+
+	effort := normalizeReasoningEffort(req.ReasoningEffort)
+	if effort == "" {
+		effort = normalizeReasoningEffort(defaultEffort)
+	}
+	if known {
+		if !spec.Reasoning || len(spec.ReasoningEfforts) == 0 {
+			effort = ""
+		} else if effort != "" {
+			matched := ""
+			for _, candidate := range spec.ReasoningEfforts {
+				if strings.EqualFold(candidate, effort) {
+					matched = candidate
+					break
+				}
+			}
+			effort = matched
+		}
+	}
+	req.ReasoningEffort = effort
+	return req
+}
+
 func (a *HTTPAdapter) ListModels(ctx context.Context) ([]contracts.LLMModelInfo, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := a.checkPreconditions(); err != nil {
-		return nil, err
+	if a.proxyErr != nil {
+		return nil, &Error{
+			StatusCode: http.StatusBadRequest,
+			Message:    a.sanitizeText(a.proxyErr.Error()),
+		}
+	}
+	if a.cfg.Catalog != nil && a.cfg.Catalog != DefaultCatalog() {
+		_ = a.cfg.Catalog.Sync(ctx)
+	}
+	if a.cfg.APIKey == "" {
+		if a.cfg.Catalog != nil {
+			if models := a.cfg.Catalog.ProviderModels(a.cfg.Provider); len(models) > 0 {
+				return models, nil
+			}
+		}
+		return nil, &Error{
+			StatusCode: http.StatusUnauthorized,
+			Message:    "LLM API key is not configured. Please set it in Settings.",
+		}
 	}
 
 	var models []contracts.LLMModelInfo
@@ -318,13 +386,18 @@ func (a *HTTPAdapter) ListModels(ctx context.Context) ([]contracts.LLMModelInfo,
 		return true, retryAfter, callErr
 	})
 	if err != nil {
+		var llmErr *Error
+		if a.cfg.Catalog != nil && errors.As(err, &llmErr) &&
+			(llmErr.StatusCode == http.StatusNotFound || llmErr.StatusCode == http.StatusMethodNotAllowed) {
+			if fallback := a.cfg.Catalog.ProviderModels(a.cfg.Provider); len(fallback) > 0 {
+				return fallback, nil
+			}
+		}
 		return nil, err
 	}
 	return models, nil
 }
 
-// Ping verifies connectivity and credentials against the configured provider, falling back
-// to a minimal 1-token chat request when an OpenAI-compatible or Anthropic gateway omits /models.
 func (a *HTTPAdapter) Ping(ctx context.Context) (PingResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -407,9 +480,7 @@ func (a *HTTPAdapter) runWithRetry(ctx context.Context, fn func() (canRetry bool
 	return lastErr
 }
 
-// ── Error classification & secret redaction ──────────────────────────────────
-
-var secretPattern = regexp.MustCompile(`(?i)(sk-[a-z0-9_\-]{6,}|AIza[0-9a-z_\-]{12,}|Bearer\s+[a-z0-9_\-\.]{6,}|x-api-key\s*[:=]\s*\S+|x-goog-api-key\s*[:=]\s*\S+|api[_-]?key\s*[:=]\s*["']?[a-z0-9_\-\.]{6,}["']?)`)
+var secretPattern = regexp.MustCompile(`(?i)(sk-[a-z0-9_\-]{6,}|AIza[0-9a-z_\-]{12,}|AQ\.[0-9a-z_\-\.]{16,}|Bearer\s+[a-z0-9_\-\.]{6,}|x-api-key\s*[:=]\s*\S+|x-goog-api-key\s*[:=]\s*\S+|api[_-]?key\s*[:=]\s*["']?[a-z0-9_\-\.]{6,}["']?)`)
 
 func (a *HTTPAdapter) sanitizeText(s string) string {
 	if a.cfg.APIKey != "" {

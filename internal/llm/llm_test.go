@@ -27,14 +27,12 @@ func TestRegistryProvidersDetectionAndSettingsNormalization(t *testing.T) {
 		t.Fatalf("expected 6 cn + 5 global providers, got cn=%d global=%d", len(cn), len(global))
 	}
 
-	// Verify deep copy isolation.
 	all[0].Models[0] = "mutated-model"
 	fresh, ok := ProviderByID(all[0].ID)
 	if !ok || fresh.Models[0] == "mutated-model" {
 		t.Fatalf("Providers() did not return a deep clone: %+v", fresh)
 	}
 
-	// Verify every preset model across all 11 vendors passes the 2-year latest-generation filter on 2026-12-19.
 	refNow := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
 	for _, p := range Providers() {
 		if p.ID == "" || p.NameZH == "" || p.NameEN == "" || p.BaseURL == "" || p.DefaultModel == "" {
@@ -61,14 +59,13 @@ func TestRegistryProvidersDetectionAndSettingsNormalization(t *testing.T) {
 		}
 	}
 
-	if IsPresetBaseURL("https://my-private-gateway.internal/v1") {
-		t.Errorf("custom gateway URL should not match IsPresetBaseURL")
+	if IsPresetBaseURL("") || IsPresetBaseURL("https://my-private-gateway.internal/v1") {
+		t.Errorf("empty or custom gateway URL should not match IsPresetBaseURL")
 	}
-	if IsPresetModel("my-finetuned-llama-70b") {
-		t.Errorf("custom model should not match IsPresetModel")
+	if IsPresetModel("") || IsPresetModel("my-finetuned-llama-70b") {
+		t.Errorf("empty or custom model should not match IsPresetModel")
 	}
 
-	// DetectProviderID across official and regional hosts.
 	detectCases := []struct {
 		protocol string
 		baseURL  string
@@ -104,7 +101,6 @@ func TestRegistryProvidersDetectionAndSettingsNormalization(t *testing.T) {
 		}
 	}
 
-	// NormalizeSettings fills protocol, baseURL, and default model from provider ID or URL inference.
 	s1 := contracts.Settings{LLMProvider: "zhipu"}
 	NormalizeSettings(&s1)
 	if s1.LLMProtocol != "openai" || s1.LLMBaseURL != "https://open.bigmodel.cn/api/paas/v4" || s1.LLMModel != "glm-5.4" {
@@ -128,6 +124,17 @@ func TestRegistryProvidersDetectionAndSettingsNormalization(t *testing.T) {
 	if s4.LLMProvider != "openai" || s4.LLMProtocol != "openai" || s4.LLMBaseURL != "https://api.openai.com/v1" || s4.LLMModel != "gpt-6.1-sol" {
 		t.Fatalf("NormalizeSettings(empty) unexpected: %+v", s4)
 	}
+
+	s5 := contracts.Settings{LLMProvider: "openai", LLMReasoningEffort: "  AUTO "}
+	NormalizeSettings(&s5)
+	if s5.LLMReasoningEffort != "" {
+		t.Fatalf("expected NormalizeSettings(AUTO) to clear effort, got %q", s5.LLMReasoningEffort)
+	}
+	s6 := contracts.Settings{LLMProvider: "openai", LLMReasoningEffort: " High "}
+	NormalizeSettings(&s6)
+	if s6.LLMReasoningEffort != "high" {
+		t.Fatalf("expected NormalizeSettings(High) = high, got %q", s6.LLMReasoningEffort)
+	}
 }
 
 func TestFilterLatestGenerationModelsExcludesLegacyAndNonChat(t *testing.T) {
@@ -137,7 +144,6 @@ func TestFilterLatestGenerationModelsExcludesLegacyAndNonChat(t *testing.T) {
 	ts2026Late := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC).Unix()
 
 	mustDrop := []contracts.LLMModelInfo{
-		// Non-chat modalities
 		{ID: "text-embedding-3-large"},
 		{ID: "rerank-v3.5"},
 		{ID: "omni-moderation-latest"},
@@ -175,9 +181,9 @@ func TestFilterLatestGenerationModelsExcludesLegacyAndNonChat(t *testing.T) {
 		{ID: "qwen-asr-turbo"},
 		{ID: "qwen-mt-plus"},
 		{ID: "pixtral-12b-2409"},
-		{ID: "voxtral-small-latest"},
+		{ID: "voxtral-mini-latest"},
+		{ID: "voxtral-mini-tts-latest"},
 
-		// Legacy families across all 11 vendors
 		{ID: "gpt-3.5-turbo"},
 		{ID: "gpt-4"},
 		{ID: "gpt-4-turbo"},
@@ -248,7 +254,10 @@ func TestFilterLatestGenerationModelsExcludesLegacyAndNonChat(t *testing.T) {
 		{ID: "glm-4v-plus"},
 		{ID: "glm-4-long"},
 		{ID: "glm-4-plus"},
-		{ID: "glm-4.5"},
+		{ID: "qwen-plus"},
+		{ID: "mistral-medium-latest"},
+		{ID: "codestral-latest"},
+		{ID: "kimi-k2.6"},
 		{ID: "moonshot-v1-128k"},
 		{ID: "kimi-k1.5"},
 		{ID: "kimi-k2-0711"},
@@ -257,7 +266,6 @@ func TestFilterLatestGenerationModelsExcludesLegacyAndNonChat(t *testing.T) {
 		{ID: "minimax-m1"},
 		{ID: "minimax-m2"},
 
-		// Explicit <=2024 date slugs and CreatedAt < cutoff
 		{ID: "qwen-plus-2024-09-19"},
 		{ID: "mistral-large-2407"},
 		{ID: "custom-chat-240806"},
@@ -270,7 +278,7 @@ func TestFilterLatestGenerationModelsExcludesLegacyAndNonChat(t *testing.T) {
 	mustKeep := []contracts.LLMModelInfo{
 		{ID: "gpt-6-luna", CreatedAt: ts2026Early},
 		{ID: "gpt-6.1-sol", Name: "GPT-6.1 Sol", CreatedAt: ts2026Early},
-		{ID: "gpt-6.1-sol", ContextWindow: 400000}, // duplicate enriches ContextWindow
+		{ID: "gpt-6.1-sol", ContextWindow: 400000},
 		{ID: "gpt-6.4-experimental", CreatedAt: ts2026Late},
 		{ID: "doubao-seed-2-2-turbo-261215", CreatedAt: ts2026Late},
 		{ID: "doubao-seed-2-1-pro-260915", CreatedAt: ts2026Early},
@@ -278,7 +286,7 @@ func TestFilterLatestGenerationModelsExcludesLegacyAndNonChat(t *testing.T) {
 		{ID: "glm-5.4", CreatedAt: ts2026Late},
 		{ID: "kimi-k3.1-pro", CreatedAt: ts2026Late},
 		{ID: "MiniMax-M4", CreatedAt: ts2026Late},
-		{ID: "qwen-plus", CreatedAt: ts2024}, // rolling current-gen alias survives old alias-creation timestamp
+		{ID: "qwen4-max", CreatedAt: ts2026Late},
 	}
 
 	combined := append([]contracts.LLMModelInfo{}, mustDrop...)
@@ -309,7 +317,7 @@ func TestFilterLatestGenerationModelsExcludesLegacyAndNonChat(t *testing.T) {
 		"glm-5.4",
 		"kimi-k3.1-pro",
 		"MiniMax-M4",
-		"qwen-plus",
+		"qwen4-max",
 	}
 	if len(got) != len(expectedIDs) {
 		t.Fatalf("expected %d surviving models, got %d: %+v", len(expectedIDs), len(got), got)
@@ -320,7 +328,6 @@ func TestFilterLatestGenerationModelsExcludesLegacyAndNonChat(t *testing.T) {
 		}
 	}
 
-	// Curated OpenAI models ("gpt-6.1-sol", then "gpt-6-luna") must rank first in preset order!
 	if got[0].ID != "gpt-6.1-sol" || got[1].ID != "gpt-6-luna" {
 		t.Fatalf("expected curated models ranked first [gpt-6.1-sol, gpt-6-luna], got [%s, %s]", got[0].ID, got[1].ID)
 	}
@@ -330,7 +337,6 @@ func TestFilterLatestGenerationModelsExcludesLegacyAndNonChat(t *testing.T) {
 }
 
 func TestOpenAIAdapterCustomPathsReasoningListModelsAndPingFallback(t *testing.T) {
-	// Test Doubao Ark /api/v3 path preservation, reasoning_content skipping, ListModels, and Ping.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if got := r.Header.Get("Authorization"); got != "Bearer sk-ark-secret-123456" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -398,7 +404,6 @@ func TestOpenAIAdapterCustomPathsReasoningListModelsAndPingFallback(t *testing.T
 		t.Fatalf("unexpected tool calls: %+v", resp.ToolCalls)
 	}
 
-	// Test Zhipu /api/paas/v4 Ping fallback when GET /models returns 404.
 	var sawFallbackChat atomic.Bool
 	zhipuSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -434,7 +439,6 @@ func TestOpenAIAdapterCustomPathsReasoningListModelsAndPingFallback(t *testing.T
 		t.Fatalf("expected 404 /models -> 200 /chat/completions fallback, got %+v", pingRes)
 	}
 
-	// Bare host without path appends /v1 automatically.
 	modelsURL, chatURL := resolveOpenAIEndpoints("http://127.0.0.1:8080", "custom")
 	if modelsURL != "http://127.0.0.1:8080/v1/models" || chatURL != "http://127.0.0.1:8080/v1/chat/completions" {
 		t.Fatalf("bare host did not resolve to /v1: models=%s chat=%s", modelsURL, chatURL)
@@ -466,7 +470,6 @@ func TestAnthropicAdapterThinkingListModelsAndPingFallback(t *testing.T) {
 			if reqBody.System != "System instruction" {
 				t.Errorf("expected extracted system prompt, got %q", reqBody.System)
 			}
-			// Verify two consecutive tool messages were merged into one user turn with 2 tool_result blocks.
 			if len(reqBody.Messages) == 3 {
 				blocks, ok := reqBody.Messages[2].Content.([]any)
 				if !ok || len(blocks) != 2 {
@@ -540,7 +543,6 @@ func TestAnthropicAdapterThinkingListModelsAndPingFallback(t *testing.T) {
 		t.Fatalf("unexpected Anthropic tool calls: %+v", resp.ToolCalls)
 	}
 
-	// Verify /anthropic prefix and 405 Ping fallback to POST /anthropic/v1/messages.
 	var sawFallbackMessages atomic.Bool
 	compatSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -573,7 +575,6 @@ func TestGeminiAdapterStreamingThoughtSignatureToolsListModelsAndPing(t *testing
 	geminiKey := "AIzaSyTestGeminiSecretKey123456"
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Ensure API key is NEVER placed in query string.
 		if strings.Contains(r.URL.RawQuery, geminiKey) || r.URL.Query().Get("key") != "" {
 			t.Errorf("Gemini API key must never appear in URL query: %s", r.URL.String())
 		}
@@ -651,8 +652,6 @@ func TestGeminiAdapterStreamingThoughtSignatureToolsListModelsAndPing(t *testing
 				return
 			}
 
-			// Turn 2: verify thoughtSignature was preserved on model functionCall part
-			// and consecutive tool results were correlated by ToolCallID -> functionResponse.name!
 			if !strings.Contains(string(rawJSON), `"thoughtSignature":"sig_opaque_token_42"`) {
 				t.Errorf("second turn missing preserved thoughtSignature: %s", string(rawJSON))
 			}
@@ -660,7 +659,6 @@ func TestGeminiAdapterStreamingThoughtSignatureToolsListModelsAndPing(t *testing
 				t.Errorf("second turn missing correlated functionResponse name probe_url: %s", string(rawJSON))
 			}
 
-			// Exercise application/json array fallback on Turn 2.
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`[
 				{"candidates":[{"content":{"role":"model","parts":[{"text":"Hidden thought 2","thought":true}]}}]},
@@ -674,7 +672,6 @@ func TestGeminiAdapterStreamingThoughtSignatureToolsListModelsAndPing(t *testing
 	}))
 	defer srv.Close()
 
-	// Use bare host URL to verify /v1beta auto-resolution.
 	adapter := NewAdapter(Config{
 		Provider: "gemini",
 		Protocol: "gemini",
@@ -737,7 +734,6 @@ func TestGeminiAdapterStreamingThoughtSignatureToolsListModelsAndPing(t *testing
 		t.Fatalf("expected probe_url tool call with thoughtSignature, got %+v", resp1.ToolCalls)
 	}
 
-	// Turn 2: omit ToolName on tool message to prove correlation from preceding assistant ToolCalls by ToolCallID!
 	resp2, err := adapter.StreamChat(context.Background(), ChatRequest{
 		Messages: []Message{
 			{Role: "system", Content: "You are concise."},
@@ -787,7 +783,6 @@ func TestRetryAfterAndSecretRedactionAcrossKeyFormats(t *testing.T) {
 		t.Fatalf("expected ListModels recovery after 429+503, got models=%+v attempts=%d err=%v", models, attempts, err)
 	}
 
-	// Verify secrets (literal key, sk-..., AIza..., Bearer, x-api-key, x-goog-api-key) never leak in errors.
 	googleKey := "AIzaSySuperSecretGeminiToken998877"
 	skKey := "sk-proj-UltraSecretOpenAIToken554433"
 	customKey := "zhipu.custom.jwt.secret.token"
