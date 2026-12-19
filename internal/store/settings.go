@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/EvilIrving/mediabrief/internal/contracts"
-	"github.com/EvilIrving/mediabrief/internal/llm"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -58,7 +57,7 @@ func applySettingsDefaults(cfg *contracts.Settings, d contracts.Settings) {
 	if strings.TrimSpace(cfg.AgentBackend) == "" {
 		cfg.AgentBackend = d.AgentBackend
 	}
-	llm.NormalizeSettings(cfg)
+	contracts.NormalizeLLMSettings(cfg)
 	if strings.TrimSpace(cfg.ASREngine) == "" {
 		cfg.ASREngine = d.ASREngine
 	}

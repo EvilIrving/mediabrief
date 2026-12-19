@@ -24,15 +24,17 @@ func TestSettingsPersistenceAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadSettings on empty store failed: %v", err)
 	}
-	if cfg.Theme != "dark" || cfg.OutputLanguage != "zh" || cfg.SummaryMode != "standard" || cfg.LLMProvider != "openai" || cfg.LLMModel != "gpt-6.1-sol" || cfg.SearchProvider != "anysearch" || cfg.SearchBaseURL != "https://api.anysearch.com" {
+	if cfg.Theme != "dark" || cfg.OutputLanguage != "zh" || cfg.SummaryMode != "standard" || cfg.LLMProvider != "deepseek" || cfg.LLMModel != "deepseek-flash" || cfg.SearchProvider != "anysearch" || cfg.SearchBaseURL != "https://api.anysearch.com" {
 		t.Fatalf("unexpected default settings: %+v", cfg)
 	}
 
+	cfg.AgioLastModel = "claude:claude-sonnet-4-6"
+	cfg.AgioDisabledAgents = []string{"kiro"}
 	cfg.LLMProvider = "anthropic"
 	cfg.LLMProtocol = "anthropic"
 	cfg.LLMBaseURL = ""
 	cfg.LLMAPIKey = "sk-ant-test-secret-123"
-	cfg.LLMModel = "claude-sonnet-5-5"
+	cfg.LLMModel = "claude-sonnet-4-6"
 	cfg.OutputLanguage = "en"
 	cfg.CookieBrowser = "chrome"
 	cfg.SearchProvider = "tavily"
@@ -58,10 +60,12 @@ func TestSettingsPersistenceAndPermissions(t *testing.T) {
 		t.Fatalf("LoadSettings after save failed: %v", err)
 	}
 	if loaded.LLMAPIKey != "sk-ant-test-secret-123" ||
+		loaded.AgioLastModel != "claude:claude-sonnet-4-6" ||
+		len(loaded.AgioDisabledAgents) != 1 || loaded.AgioDisabledAgents[0] != "kiro" ||
 		loaded.LLMProvider != "anthropic" ||
 		loaded.LLMProtocol != "anthropic" ||
 		loaded.LLMBaseURL != "https://api.anthropic.com" ||
-		loaded.LLMModel != "claude-sonnet-5-5" ||
+		loaded.LLMModel != "claude-sonnet-4-6" ||
 		loaded.CookieBrowser != "chrome" ||
 		loaded.SearchProvider != "tavily" ||
 		loaded.SearchBaseURL != "https://api.tavily.com" ||
@@ -87,7 +91,7 @@ func TestSettingsPersistenceAndPermissions(t *testing.T) {
 		t.Fatalf("partial settings default merge failed: %+v", partial)
 	}
 
-	// Partial YAML with domestic BaseURL infers LLMProvider, Protocol, and DefaultModel.
+	// Partial YAML with DeepSeek BaseURL infers LLMProvider, Protocol, and DefaultModel.
 	if err := os.WriteFile(st.SettingsPath(), []byte("llm_base_url: https://api.deepseek.com/v1\n"), 0o600); err != nil {
 		t.Fatalf("write deepseek partial yaml: %v", err)
 	}
@@ -95,7 +99,7 @@ func TestSettingsPersistenceAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadSettings deepseek partial failed: %v", err)
 	}
-	if inferred.LLMProvider != "deepseek" || inferred.LLMProtocol != "openai" || inferred.LLMModel != "deepseek-flash" {
+	if inferred.LLMProvider != "deepseek" || inferred.LLMProtocol != "openai-chat" || inferred.LLMModel != "deepseek-flash" {
 		t.Fatalf("expected deepseek provider inference, got: %+v", inferred)
 	}
 }
@@ -254,5 +258,38 @@ func TestSettingsPerProviderProfileIsolation(t *testing.T) {
 	}
 	if loaded.LLMProviders["deepseek"].APIKey != "" || loaded.LLMProviders["openai"].APIKey != "" {
 		t.Fatalf("unconfigured providers must have empty API keys, got %+v", loaded.LLMProviders)
+	}
+}
+
+func TestDomesticPresetsAndCustomOpenAIBaseURLNormalization(t *testing.T) {
+	for _, pid := range []string{"deepseek", "qwen", "doubao", "zhipu", "kimi", "minimax", "openai", "anthropic", "gemini", "xai", "mistral", "custom"} {
+		cfg := contracts.DefaultSettings()
+		cfg.LLMProvider = pid
+		cfg.LLMProtocol = ""
+		cfg.LLMBaseURL = ""
+		cfg.LLMModel = ""
+		contracts.NormalizeLLMSettings(&cfg)
+		if cfg.LLMProvider != pid {
+			t.Fatalf("expected preset %q preserved, got %q", pid, cfg.LLMProvider)
+		}
+	}
+
+	customProxyOpenAI := contracts.DefaultSettings()
+	customProxyOpenAI.LLMProvider = "openai"
+	customProxyOpenAI.LLMProtocol = "openai"
+	customProxyOpenAI.LLMBaseURL = "https://gateway.example.com/v1"
+	customProxyOpenAI.LLMModel = "gpt-4.1"
+	contracts.NormalizeLLMSettings(&customProxyOpenAI)
+	if customProxyOpenAI.LLMProtocol != "openai-chat" {
+		t.Fatalf("expected third-party base URL under openai preset to stay openai-chat, got %q", customProxyOpenAI.LLMProtocol)
+	}
+
+	officialOpenAI := contracts.DefaultSettings()
+	officialOpenAI.LLMProvider = "openai"
+	officialOpenAI.LLMProtocol = "openai"
+	officialOpenAI.LLMBaseURL = "https://api.openai.com/v1"
+	contracts.NormalizeLLMSettings(&officialOpenAI)
+	if officialOpenAI.LLMProtocol != "openai-responses" {
+		t.Fatalf("expected official api.openai.com to upgrade to openai-responses, got %q", officialOpenAI.LLMProtocol)
 	}
 }

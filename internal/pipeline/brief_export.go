@@ -12,15 +12,14 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/EvilIrving/mediabrief/internal/contracts"
 	"go.yaml.in/yaml/v3"
 )
 
-// BriefSchemaVersion identifies the Phase-2 Brief-compatible artifact directory schema.
 const BriefSchemaVersion = 1
 
-// ArtifactMeta is written to meta.json inside ~/.mediabrief/artifacts/<id>/.
 type ArtifactMeta struct {
 	BriefSchemaVersion int       `json:"brief_schema_version"`
 	ID                 string    `json:"id"`
@@ -43,13 +42,6 @@ type ArtifactMeta struct {
 	GeneratedAt        time.Time `json:"generated_at,omitempty"`
 }
 
-// WriteArtifacts atomically writes the canonical Brief-compatible artifact set
-// into artifactDir:
-//   - source.txt     (exact raw transcript — matches python-brief curated/<id>.source.txt)
-//   - segments.json  (timestamped segments array)
-//   - meta.json      (source metadata + brief_schema_version: 1 + SHA-256 hashes)
-//   - summary.md     (final AI summary with YAML frontmatter)
-//   - transcript.md  (cleaned readable transcript with [MM:SS] timestamps)
 func WriteArtifacts(artifactDir string, bundle *contracts.TranscriptBundle, summary *contracts.SummaryResult) error {
 	if strings.TrimSpace(artifactDir) == "" {
 		return fmt.Errorf("artifactDir is required")
@@ -61,7 +53,6 @@ func WriteArtifacts(artifactDir string, bundle *contracts.TranscriptBundle, summ
 		return fmt.Errorf("create artifact dir: %w", err)
 	}
 
-	// 1. source.txt — exact raw transcript
 	rawSource := bundle.RawText
 	if strings.TrimSpace(rawSource) == "" && len(bundle.Segments) > 0 {
 		parts := make([]string, 0, len(bundle.Segments))
@@ -77,7 +68,6 @@ func WriteArtifacts(artifactDir string, bundle *contracts.TranscriptBundle, summ
 		return fmt.Errorf("write source.txt: %w", err)
 	}
 
-	// 2. segments.json
 	segments := bundle.Segments
 	if segments == nil {
 		segments = []contracts.Segment{}
@@ -91,7 +81,6 @@ func WriteArtifacts(artifactDir string, bundle *contracts.TranscriptBundle, summ
 		return fmt.Errorf("write segments.json: %w", err)
 	}
 
-	// 3. transcript.md (cleaned readable transcript with [MM:SS] timestamps)
 	transcriptBody := ""
 	if summary != nil && strings.TrimSpace(summary.CleanTranscript) != "" {
 		transcriptBody = strings.TrimSpace(summary.CleanTranscript)
@@ -106,14 +95,12 @@ func WriteArtifacts(artifactDir string, bundle *contracts.TranscriptBundle, summ
 		return fmt.Errorf("write transcript.md: %w", err)
 	}
 
-	// 4. summary.md (YAML frontmatter + SummaryMarkdown)
 	summaryMD := buildSummaryMarkdownFile(bundle, summary)
 	summaryBytes := []byte(summaryMD)
 	if err := writeArtifactAtomic(filepath.Join(artifactDir, "summary.md"), summaryBytes); err != nil {
 		return fmt.Errorf("write summary.md: %w", err)
 	}
 
-	// 5. meta.json (with brief_schema_version: 1 and integrity SHA-256 hashes)
 	meta := ArtifactMeta{
 		BriefSchemaVersion: BriefSchemaVersion,
 		ID:                 bundle.Meta.ID,
@@ -196,8 +183,6 @@ func buildSummaryMarkdownFile(bundle *contracts.TranscriptBundle, summary *contr
 	return sb.String()
 }
 
-// ExportMarkdown renders a complete standalone Markdown export for a session
-// containing metadata header, summary, and cleaned timestamped transcript.
 func ExportMarkdown(sess *contracts.Session) string {
 	if sess == nil {
 		return ""
@@ -261,10 +246,9 @@ var (
 	mdHeadingPrefixRe = regexp.MustCompile(`(?m)^#{1,6}\s+`)
 	mdBoldItalicRe    = regexp.MustCompile(`(\*\*|__|\*|_)`)
 	mdCodeTickRe      = regexp.MustCompile("`+")
+	multiNewlineRe    = regexp.MustCompile(`\n{3,}`)
 )
 
-// ExportPlainText renders a clean plain-text export of a session with Markdown
-// formatting markers stripped.
 func ExportPlainText(sess *contracts.Session) string {
 	if sess == nil {
 		return ""
@@ -320,7 +304,101 @@ func stripBasicMarkdown(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// FormatTimestamp formats seconds into [MM:SS] or [HH:MM:SS] for >= 1 hour.
+func FormatTimestampedTranscript(bundle *contracts.TranscriptBundle) string {
+	if bundle == nil {
+		return ""
+	}
+	return normalizeMarkdownParagraphs(strings.Join(buildTimestampedInputBlocks(bundle), "\n\n"))
+}
+
+func buildTimestampedInputBlocks(bundle *contracts.TranscriptBundle) []string {
+	if len(bundle.Segments) > 0 {
+		var blocks []string
+		var curText strings.Builder
+		var curStart float64
+		hasCur := false
+
+		flush := func() {
+			if !hasCur {
+				return
+			}
+			body := strings.TrimSpace(curText.String())
+			if body != "" {
+				blocks = append(blocks, fmt.Sprintf("%s %s", FormatTimestamp(curStart), body))
+			}
+			curText.Reset()
+			hasCur = false
+		}
+
+		for _, seg := range bundle.Segments {
+			txt := strings.TrimSpace(seg.Text)
+			if txt == "" {
+				continue
+			}
+			if !hasCur {
+				curStart = seg.Start
+				curText.WriteString(txt)
+				hasCur = true
+				continue
+			}
+			sep := " "
+			if looksMostlyCJK(txt) || looksMostlyCJK(curText.String()) {
+				sep = ""
+			}
+			if len([]rune(curText.String()))+len([]rune(txt)) > 260 || (seg.Start-curStart) > 35 {
+				flush()
+				curStart = seg.Start
+				curText.WriteString(txt)
+				hasCur = true
+			} else {
+				curText.WriteString(sep)
+				curText.WriteString(txt)
+			}
+		}
+		flush()
+		if len(blocks) > 0 {
+			return blocks
+		}
+	}
+
+	raw := strings.ReplaceAll(strings.TrimSpace(bundle.RawText), "\r\n", "\n")
+	if raw == "" {
+		return nil
+	}
+	rawParas := regexp.MustCompile(`\n\s*\n`).Split(raw, -1)
+	var blocks []string
+	for _, p := range rawParas {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			blocks = append(blocks, p)
+		}
+	}
+	return blocks
+}
+
+func normalizeMarkdownParagraphs(text string) string {
+	text = strings.ReplaceAll(strings.TrimSpace(text), "\r\n", "\n")
+	text = multiNewlineRe.ReplaceAllString(text, "\n\n")
+	return strings.TrimSpace(text)
+}
+
+func looksMostlyCJK(s string) bool {
+	var total, cjk int
+	for _, r := range s {
+		if unicode.IsSpace(r) {
+			continue
+		}
+		total++
+		if (r >= 0x4E00 && r <= 0x9FFF) || (r >= 0x3040 && r <= 0x30FF) || (r >= 0xAC00 && r <= 0xD7AF) {
+			cjk++
+		}
+	}
+	if total == 0 {
+		return false
+	}
+	return cjk*4 >= total
+}
+
 func FormatTimestamp(sec float64) string {
 	if sec < 0 || math.IsNaN(sec) || math.IsInf(sec, 0) {
 		sec = 0
