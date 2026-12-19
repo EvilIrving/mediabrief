@@ -1,0 +1,12 @@
+name: MediaBrief
+id: dev.onecat.mediabrief
+version: 2.0.0
+copyright: © 2026 MediaBrief
+appearance: dark
+icon:
+  png: assets/Icon.png
+dev:
+  target: native
+build:
+  output: dist
+  targets: [macos_arm64, macos_x64, windows_x64, windows_arm64]
