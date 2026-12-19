@@ -1,0 +1,10 @@
+# Build output
+apps/mediabrief/dist/
+dist/
+nsgo-dist/
+
+# NSGo tool cache / generated metadata
+.nsgo/
+
+# macOS
+.DS_Store
