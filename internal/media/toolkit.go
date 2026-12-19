@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -21,50 +22,47 @@ import (
 )
 
 const (
-	ToolYTDLP  = "yt-dlp"
-	ToolFFmpeg = "ffmpeg"
-	ToolDeno   = "deno"
+	ToolYTDLP       = "yt-dlp"
+	ToolFFmpeg      = "ffmpeg"
+	ToolDeno        = "deno"
+	ToolCrispASR    = "crispasr"
+	ToolCrispASRCPU = "crispasr-cpu"
 )
 
-// ToolStatus describes the discovery state of a single CLI binary tool.
 type ToolStatus struct {
 	ID        string `json:"id"`
 	Path      string `json:"path,omitempty"`
 	Version   string `json:"version,omitempty"`
 	Installed bool   `json:"installed"`
-	Source    string `json:"source"` // private, path, homebrew, missing
+	Source    string `json:"source"`
 }
 
-// DownloadProgress reports streaming download/verification/extraction state.
 type DownloadProgress struct {
 	ToolID     string  `json:"tool_id"`
 	Downloaded int64   `json:"downloaded"`
 	Total      int64   `json:"total"`
 	Percent    float64 `json:"percent"`
-	Stage      string  `json:"stage"` // downloading, verifying, extracting, done
+	Stage      string  `json:"stage"`
 }
 
-// DownloadSpec describes how to fetch and unpack a standalone binary tool.
 type DownloadSpec struct {
 	URL         string
-	SHA256      string // Optional lowercase hex digest; verified strictly when non-empty.
-	ArchiveType string // "", "zip", "tar.gz"
-	BinaryName  string // Target binary name (e.g., "yt-dlp", "ffmpeg.exe")
+	SHA256      string
+	ArchiveType string
+	BinaryName  string
 }
 
-// Toolkit manages MediaBrief's private cross-platform media binaries
-// (~/.mediabrief/tools/<id>/) with fallback to system PATH / Homebrew.
 type Toolkit struct {
 	ToolsDir            string
 	GOOS                string
 	GOARCH              string
+	ProxyURL            string
 	HTTPClient          *http.Client
-	Specs               map[string]DownloadSpec // Optional per-tool override (used by tests or custom mirrors)
-	DisableSystemLookup bool                    // When true, only inspects ToolsDir
+	Specs               map[string]DownloadSpec
+	DisableSystemLookup bool
 	LookPathFn          func(string) (string, error)
 }
 
-// DefaultToolsDir returns ~/.mediabrief/tools.
 func DefaultToolsDir() string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
@@ -73,7 +71,6 @@ func DefaultToolsDir() string {
 	return filepath.Join(home, ".mediabrief", "tools")
 }
 
-// NewToolkit creates a Toolkit rooted at toolsDir (or DefaultToolsDir when empty).
 func NewToolkit(toolsDir string) *Toolkit {
 	if toolsDir == "" {
 		toolsDir = DefaultToolsDir()
@@ -111,9 +108,27 @@ func (t *Toolkit) toolsDir() string {
 
 func (t *Toolkit) httpClient() *http.Client {
 	if t != nil && t.HTTPClient != nil {
+		if strings.TrimSpace(t.ProxyURL) == "" {
+			return t.HTTPClient
+		}
+	}
+	if t != nil && strings.TrimSpace(t.ProxyURL) != "" {
+		if u, err := url.Parse(strings.TrimSpace(t.ProxyURL)); err == nil {
+			tr := http.DefaultTransport.(*http.Transport).Clone()
+			tr.Proxy = http.ProxyURL(u)
+			return &http.Client{Transport: tr, Timeout: 15 * time.Minute}
+		}
+	}
+	if t != nil && t.HTTPClient != nil {
 		return t.HTTPClient
 	}
 	return &http.Client{Timeout: 15 * time.Minute}
+}
+
+func (t *Toolkit) SetProxyURL(proxyURL string) {
+	if t != nil {
+		t.ProxyURL = strings.TrimSpace(proxyURL)
+	}
 }
 
 func (t *Toolkit) lookPath(name string) (string, error) {
@@ -124,21 +139,22 @@ func (t *Toolkit) lookPath(name string) (string, error) {
 }
 
 func (t *Toolkit) binaryFilename(toolID string) string {
+	base := toolID
+	if toolID == ToolCrispASRCPU {
+		base = ToolCrispASR
+	}
 	if t.goos() == "windows" {
-		if !strings.HasSuffix(strings.ToLower(toolID), ".exe") {
-			return toolID + ".exe"
+		if !strings.HasSuffix(strings.ToLower(base), ".exe") {
+			return base + ".exe"
 		}
 	}
-	return toolID
+	return base
 }
 
-// PrivateBinaryPath returns the canonical private installation path for toolID.
 func (t *Toolkit) PrivateBinaryPath(toolID string) string {
 	return filepath.Join(t.toolsDir(), toolID, t.binaryFilename(toolID))
 }
 
-// Lookup resolves toolID without invoking subprocesses.
-// Lookup priority: private ToolsDir -> system PATH -> macOS Homebrew dirs.
 func (t *Toolkit) Lookup(toolID string) ToolStatus {
 	status := ToolStatus{
 		ID:     toolID,
@@ -180,7 +196,6 @@ func (t *Toolkit) Lookup(toolID string) ToolStatus {
 	return status
 }
 
-// Status resolves toolID and probes its version string if installed.
 func (t *Toolkit) Status(ctx context.Context, toolID string) ToolStatus {
 	st := t.Lookup(toolID)
 	if !st.Installed {
@@ -190,9 +205,8 @@ func (t *Toolkit) Status(ctx context.Context, toolID string) ToolStatus {
 	return st
 }
 
-// StatusAll returns the status of all core media binaries (yt-dlp, ffmpeg, deno).
 func (t *Toolkit) StatusAll(ctx context.Context) []ToolStatus {
-	ids := []string{ToolYTDLP, ToolFFmpeg, ToolDeno}
+	ids := []string{ToolYTDLP, ToolFFmpeg, ToolDeno, ToolCrispASR}
 	out := make([]ToolStatus, 0, len(ids))
 	for _, id := range ids {
 		out = append(out, t.Status(ctx, id))
@@ -200,8 +214,6 @@ func (t *Toolkit) StatusAll(ctx context.Context) []ToolStatus {
 	return out
 }
 
-// DownloadSpecFor returns the platform-appropriate standalone download descriptor
-// for yt-dlp, ffmpeg, or deno on darwin (arm64/amd64) and windows (amd64/arm64).
 func (t *Toolkit) DownloadSpecFor(toolID string) (DownloadSpec, error) {
 	if t != nil && t.Specs != nil {
 		if spec, ok := t.Specs[toolID]; ok {
@@ -288,12 +300,51 @@ func (t *Toolkit) DownloadSpecFor(toolID string) (DownloadSpec, error) {
 				BinaryName:  "ffmpeg.exe",
 			}, nil
 		}
+	case ToolCrispASR:
+		switch {
+		case osName == "darwin" && arch == "arm64":
+			return DownloadSpec{
+				URL:         "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.61/crispasr-macos-arm64.tar.gz",
+				SHA256:      "d01952d298a0e9f865b0bb73fb83996acc9e54119445e6582405fdc6068f3e5e",
+				ArchiveType: "tar.gz",
+				BinaryName:  "crispasr",
+			}, nil
+		case osName == "darwin" && arch == "amd64":
+			return DownloadSpec{
+				URL:         "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.61/crispasr-macos-x86_64.tar.gz",
+				SHA256:      "d6b3e562658f5e87e3ca7925cce2685f22867e7545665e671523013403de6409",
+				ArchiveType: "tar.gz",
+				BinaryName:  "crispasr",
+			}, nil
+		case osName == "windows" && arch == "amd64":
+			return DownloadSpec{
+				URL:         "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.61/crispasr-windows-x86_64-vulkan.zip",
+				SHA256:      "528de6bcf1c98691a7c6900ab2599c194725b62613b77429ea534b43b70a8071",
+				ArchiveType: "zip",
+				BinaryName:  "crispasr.exe",
+			}, nil
+		case osName == "windows" && arch == "arm64":
+			return DownloadSpec{
+				URL:         "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.61/crispasr-windows-x86_64-cpu.zip",
+				SHA256:      "35dcb2920a5b0f8f2f9c4f70245baa3ba02b3ad67658e6415273898bb9ae7dee",
+				ArchiveType: "zip",
+				BinaryName:  "crispasr.exe",
+			}, nil
+		}
+	case ToolCrispASRCPU:
+		if osName == "windows" && (arch == "amd64" || arch == "arm64") {
+			return DownloadSpec{
+				URL:         "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.61/crispasr-windows-x86_64-cpu.zip",
+				SHA256:      "35dcb2920a5b0f8f2f9c4f70245baa3ba02b3ad67658e6415273898bb9ae7dee",
+				ArchiveType: "zip",
+				BinaryName:  "crispasr.exe",
+			}, nil
+		}
 	}
 
 	return DownloadSpec{}, fmt.Errorf("no download spec for tool %q on %s/%s", toolID, osName, arch)
 }
 
-// Ensure returns an installed ToolStatus, downloading into ToolsDir on demand if missing.
 func (t *Toolkit) Ensure(ctx context.Context, toolID string, onProgress func(DownloadProgress)) (ToolStatus, error) {
 	st := t.Lookup(toolID)
 	if st.Installed {
@@ -302,8 +353,6 @@ func (t *Toolkit) Ensure(ctx context.Context, toolID string, onProgress func(Dow
 	return t.Install(ctx, toolID, onProgress)
 }
 
-// Install downloads, SHA-256 verifies (when configured), extracts (when archived),
-// and atomically installs toolID into ToolsDir/<toolID>/.
 func (t *Toolkit) Install(ctx context.Context, toolID string, onProgress func(DownloadProgress)) (ToolStatus, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -451,7 +500,6 @@ func (t *Toolkit) Install(ctx context.Context, toolID string, onProgress func(Do
 	}, nil
 }
 
-// UpdateYTDLP runs `yt-dlp -U` in place to refresh extractors without reinstalling MediaBrief.
 func (t *Toolkit) UpdateYTDLP(ctx context.Context) (string, error) {
 	st := t.Lookup(ToolYTDLP)
 	if !st.Installed {
@@ -469,6 +517,17 @@ func (t *Toolkit) UpdateYTDLP(ctx context.Context) (string, error) {
 	return combined, nil
 }
 
+func isCompanionRuntimeAsset(base string) bool {
+	lower := strings.ToLower(base)
+	return strings.HasSuffix(lower, ".dll") ||
+		strings.HasSuffix(lower, ".dylib") ||
+		strings.HasSuffix(lower, ".so") ||
+		strings.Contains(lower, ".so.") ||
+		lower == "license" ||
+		lower == "license.txt" ||
+		lower == "third_party_notices.txt"
+}
+
 func extractBinaryFromZip(zipPath, targetBase, destPath string) error {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
@@ -477,6 +536,10 @@ func extractBinaryFromZip(zipPath, targetBase, destPath string) error {
 	defer zr.Close()
 
 	wantLower := strings.ToLower(targetBase)
+	destDir := filepath.Dir(destPath)
+
+	var targetEntry *zip.File
+	var targetArchiveDir string
 	for _, entry := range zr.File {
 		if entry.FileInfo().IsDir() {
 			continue
@@ -485,42 +548,102 @@ func extractBinaryFromZip(zipPath, targetBase, destPath string) error {
 		if strings.HasPrefix(clean, "..") || strings.Contains(clean, "/../") {
 			continue
 		}
-		if strings.ToLower(path.Base(clean)) != wantLower {
+		if strings.ToLower(path.Base(clean)) == wantLower {
+			targetEntry = entry
+			targetArchiveDir = path.Dir(clean)
+			break
+		}
+	}
+	if targetEntry == nil {
+		return fmt.Errorf("binary %q not found in zip archive", targetBase)
+	}
+
+	for _, entry := range zr.File {
+		if entry.FileInfo().IsDir() || entry == targetEntry {
+			continue
+		}
+		clean := path.Clean(strings.ReplaceAll(entry.Name, "\\", "/"))
+		if strings.HasPrefix(clean, "..") || strings.Contains(clean, "/../") {
+			continue
+		}
+		if path.Dir(clean) != targetArchiveDir {
+			continue
+		}
+		base := path.Base(clean)
+		if !isCompanionRuntimeAsset(base) {
 			continue
 		}
 		rc, err := entry.Open()
 		if err != nil {
 			return err
 		}
-		err = writeReaderAtomic(destPath, rc, 0o755)
+		err = writeReaderAtomic(filepath.Join(destDir, base), rc, 0o755)
 		_ = rc.Close()
+		if err != nil {
+			return err
+		}
+	}
+
+	rc, err := targetEntry.Open()
+	if err != nil {
 		return err
 	}
-	return fmt.Errorf("binary %q not found in zip archive", targetBase)
+	err = writeReaderAtomic(destPath, rc, 0o755)
+	_ = rc.Close()
+	return err
 }
 
 func extractBinaryFromTarGz(tgzPath, targetBase, destPath string) error {
-	f, err := os.Open(tgzPath)
+	wantLower := strings.ToLower(targetBase)
+	destDir := filepath.Dir(destPath)
+
+	targetArchiveDir, found, err := scanTarGz(tgzPath, func(clean string, r io.Reader) (bool, error) {
+		if strings.ToLower(path.Base(clean)) == wantLower {
+			return true, writeReaderAtomic(destPath, r, 0o755)
+		}
+		return false, nil
+	})
 	if err != nil {
 		return err
+	}
+	if !found {
+		return fmt.Errorf("binary %q not found in tar.gz archive", targetBase)
+	}
+
+	_, _, err = scanTarGz(tgzPath, func(clean string, r io.Reader) (bool, error) {
+		base := path.Base(clean)
+		if strings.ToLower(base) == wantLower || path.Dir(clean) != targetArchiveDir {
+			return false, nil
+		}
+		if !isCompanionRuntimeAsset(base) {
+			return false, nil
+		}
+		return false, writeReaderAtomic(filepath.Join(destDir, base), r, 0o755)
+	})
+	return err
+}
+
+func scanTarGz(tgzPath string, visit func(clean string, r io.Reader) (stop bool, err error)) (matchedDir string, stopped bool, err error) {
+	f, err := os.Open(tgzPath)
+	if err != nil {
+		return "", false, err
 	}
 	defer f.Close()
 
 	gr, err := gzip.NewReader(f)
 	if err != nil {
-		return err
+		return "", false, err
 	}
 	defer gr.Close()
 
 	tr := tar.NewReader(gr)
-	wantLower := strings.ToLower(targetBase)
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return err
+			return "", false, err
 		}
 		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
 			continue
@@ -529,12 +652,15 @@ func extractBinaryFromTarGz(tgzPath, targetBase, destPath string) error {
 		if strings.HasPrefix(clean, "..") || strings.Contains(clean, "/../") {
 			continue
 		}
-		if strings.ToLower(path.Base(clean)) != wantLower {
-			continue
+		stop, verr := visit(clean, tr)
+		if verr != nil {
+			return "", false, verr
 		}
-		return writeReaderAtomic(destPath, tr, 0o755)
+		if stop {
+			return path.Dir(clean), true, nil
+		}
 	}
-	return fmt.Errorf("binary %q not found in tar.gz archive", targetBase)
+	return "", false, nil
 }
 
 func writeReaderAtomic(destPath string, r io.Reader, perm os.FileMode) error {
@@ -584,11 +710,32 @@ func probeToolVersion(ctx context.Context, toolID, binPath string) string {
 		args = []string{"--version"}
 	}
 	res, err := RunCommand(ctx, binPath, args, ExecOptions{Timeout: 5 * time.Second})
-	if err != nil && res.Stdout == "" {
+	raw := strings.TrimSpace(res.Stdout)
+	if raw == "" {
+		raw = strings.TrimSpace(res.Stderr)
+	}
+	if err != nil && raw == "" {
 		return ""
 	}
-	firstLine := strings.TrimSpace(strings.Split(strings.TrimSpace(res.Stdout), "\n")[0])
-	return firstLine
+	return parseToolVersionOutput(toolID, raw)
+}
+
+func parseToolVersionOutput(toolID, raw string) string {
+	lines := strings.Split(strings.TrimSpace(raw), "\n")
+	if toolID == ToolCrispASR || toolID == ToolCrispASRCPU {
+		for _, line := range lines {
+			k, v, ok := strings.Cut(line, ":")
+			if ok && strings.EqualFold(strings.TrimSpace(k), "version") {
+				if ver := strings.TrimSpace(v); ver != "" {
+					return ver
+				}
+			}
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(lines[0])
 }
 
 func isRegularFile(p string) bool {

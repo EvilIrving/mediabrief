@@ -26,7 +26,7 @@ func TestToolkit_DownloadSpecMatrix(t *testing.T) {
 		{"windows", "amd64"},
 		{"windows", "arm64"},
 	}
-	tools := []string{ToolYTDLP, ToolFFmpeg, ToolDeno}
+	tools := []string{ToolYTDLP, ToolFFmpeg, ToolDeno, ToolCrispASR}
 
 	for _, p := range platforms {
 		tk := &Toolkit{GOOS: p[0], GOARCH: p[1]}
@@ -58,13 +58,11 @@ func TestToolkit_LookupPriority(t *testing.T) {
 		return "", errors.New("not found")
 	}
 
-	// 1. Falls back to PATH when not in ToolsDir.
 	st := tk.Lookup(ToolYTDLP)
 	if !st.Installed || st.Source != "path" || st.Path != "/usr/local/custom/yt-dlp" {
 		t.Fatalf("expected PATH lookup, got %+v", st)
 	}
 
-	// 2. Private ToolsDir takes precedence over PATH.
 	priv := tk.PrivateBinaryPath(ToolYTDLP)
 	if err := WriteFileAtomic(priv, []byte("private-ytdlp"), 0o755); err != nil {
 		t.Fatal(err)
@@ -74,7 +72,6 @@ func TestToolkit_LookupPriority(t *testing.T) {
 		t.Fatalf("expected private lookup precedence, got %+v", st)
 	}
 
-	// 3. Missing when disabled and not present in ToolsDir.
 	tk.DisableSystemLookup = true
 	st = tk.Lookup(ToolDeno)
 	if st.Installed || st.Source != "missing" {
@@ -93,7 +90,6 @@ func TestToolkit_InstallRawAndSHA256Verification(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// Happy path: valid SHA-256 + progress callbacks.
 	toolsDir := t.TempDir()
 	tk := NewToolkit(toolsDir)
 	tk.DisableSystemLookup = true
@@ -127,7 +123,6 @@ func TestToolkit_InstallRawAndSHA256Verification(t *testing.T) {
 		}
 	}
 
-	// Error path: SHA-256 mismatch leaves no installed binary or temp file.
 	badDir := t.TempDir()
 	badTk := NewToolkit(badDir)
 	badTk.DisableSystemLookup = true
@@ -148,24 +143,27 @@ func TestToolkit_InstallRawAndSHA256Verification(t *testing.T) {
 }
 
 func TestToolkit_InstallZipAndTarGzArchives(t *testing.T) {
-	// Build a zip containing a zip-slip decoy and a nested ffmpeg binary.
 	var zipBuf bytes.Buffer
 	zw := zip.NewWriter(&zipBuf)
 	fEvil, _ := zw.Create("../evil-binary")
 	_, _ = fEvil.Write([]byte("malicious"))
 	fBin, _ := zw.Create("ffmpeg-release/bin/ffmpeg")
 	_, _ = fBin.Write([]byte("fake-ffmpeg-elf"))
+	fDll, _ := zw.Create("ffmpeg-release/bin/ggml-vulkan.dll")
+	_, _ = fDll.Write([]byte("fake-vulkan-dll"))
 	_ = zw.Close()
 	zipBytes := zipBuf.Bytes()
 	zipSum := sha256.Sum256(zipBytes)
 
-	// Build a tar.gz containing deno binary.
 	var tgzBuf bytes.Buffer
 	gw := gzip.NewWriter(&tgzBuf)
 	tw := tar.NewWriter(gw)
 	denoData := []byte("fake-deno-bin")
 	_ = tw.WriteHeader(&tar.Header{Name: "bin/deno", Mode: 0o755, Size: int64(len(denoData))})
 	_, _ = tw.Write(denoData)
+	dylibData := []byte("fake-c2pa-dylib")
+	_ = tw.WriteHeader(&tar.Header{Name: "bin/libc2pa_c.dylib", Mode: 0o755, Size: int64(len(dylibData))})
+	_, _ = tw.Write(dylibData)
 	_ = tw.Close()
 	_ = gw.Close()
 	tgzBytes := tgzBuf.Bytes()
@@ -212,7 +210,6 @@ func TestToolkit_InstallZipAndTarGzArchives(t *testing.T) {
 	if string(gotFF) != "fake-ffmpeg-elf" {
 		t.Errorf("unexpected extracted ffmpeg content: %q", string(gotFF))
 	}
-	// Ensure zip-slip decoy was NOT written outside tool dir.
 	if _, err := os.Stat(filepath.Join(toolsDir, "evil-binary")); !os.IsNotExist(err) {
 		t.Errorf("zip-slip decoy file should not exist")
 	}
@@ -224,6 +221,14 @@ func TestToolkit_InstallZipAndTarGzArchives(t *testing.T) {
 	gotDeno, _ := os.ReadFile(stDeno.Path)
 	if string(gotDeno) != "fake-deno-bin" {
 		t.Errorf("unexpected extracted deno content: %q", string(gotDeno))
+	}
+	gotDll, err := os.ReadFile(filepath.Join(filepath.Dir(stFF.Path), "ggml-vulkan.dll"))
+	if err != nil || string(gotDll) != "fake-vulkan-dll" {
+		t.Errorf("expected companion ggml-vulkan.dll extracted next to binary, err=%v data=%q", err, string(gotDll))
+	}
+	gotDylib, err := os.ReadFile(filepath.Join(filepath.Dir(stDeno.Path), "libc2pa_c.dylib"))
+	if err != nil || string(gotDylib) != "fake-c2pa-dylib" {
+		t.Errorf("expected companion libc2pa_c.dylib extracted next to binary, err=%v data=%q", err, string(gotDylib))
 	}
 }
 
@@ -243,7 +248,6 @@ func TestRunCommand_LineCallbackAndCancellation(t *testing.T) {
 		t.Errorf("unexpected stdout lines: %v (raw=%q)", lines, res.Stdout)
 	}
 
-	// Verify context cancellation kills child process tree promptly.
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	start := time.Now()
