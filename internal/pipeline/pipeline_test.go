@@ -373,3 +373,234 @@ func TestBriefCompatibleArtifactExportAndSessionExporters(t *testing.T) {
 		t.Fatalf("unexpected FormatTimestamp values")
 	}
 }
+
+func TestPipelinePropagatesVerifiedGlossaryToCleanerAndSummarizerAndMetaJSON(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		cleanerSysSeen []string
+		summarySysSeen []string
+	)
+
+	client := &stubLLM{
+		fn: func(ctx context.Context, req llm.ChatRequest, onDelta func(string)) (llm.ChatResponse, error) {
+			sys := req.Messages[0].Content
+			mu.Lock()
+			if strings.Contains(sys, "transcript copy-editor") || strings.Contains(sys, "校对与排版助手") {
+				cleanerSysSeen = append(cleanerSysSeen, sys)
+				mu.Unlock()
+				return llm.ChatResponse{
+					Content: "<transcript>\n[00:00] 今天我们用 NSGo（NSGo 原生桌面框架）结合 Andrej Karpathy（安德烈·卡帕西）提出的工具循环构建应用。\n</transcript>",
+				}, nil
+			}
+			summarySysSeen = append(summarySysSeen, sys)
+			mu.Unlock()
+
+			out := "<summary>\n## TL;DR\nNSGo 与安德烈·卡帕西（Andrej Karpathy）的 Agent 循环实践。\n</summary>"
+			if onDelta != nil {
+				onDelta(out)
+			}
+			return llm.ChatResponse{Content: out}, nil
+		},
+	}
+
+	artDir := filepath.Join(t.TempDir(), "artifacts", "glossary-ep1")
+	bundle := &contracts.TranscriptBundle{
+		Meta: contracts.MediaMeta{
+			ID:           "glossary-ep1",
+			Platform:     "local",
+			Title:        "NSGo Agent Talk",
+			Language:     "zh",
+			SourceMethod: "asr:macos-mlx",
+			CreatedAt:    time.Now().UTC(),
+		},
+		RawText: "今天我们用 NSGo 结合 Andrej Karpathy 提出的工具循环构建应用。",
+		Segments: []contracts.Segment{
+			{Start: 0, End: 14, Text: "今天我们用 NSGo 结合 Andrej Karpathy 提出的工具循环构建应用。"},
+		},
+		Glossary: []contracts.GlossaryEntry{
+			{
+				Term:         "恩斯够",
+				Canonical:    "NSGo",
+				Translation:  "NSGo 原生桌面框架",
+				Note:         "跨端 Go 原生桌面 UI 库",
+				ReferenceURL: "https://nsgo.dev",
+			},
+			{
+				Term:         "卡帕西",
+				Canonical:    "Andrej Karpathy",
+				Translation:  "安德烈·卡帕西",
+				ReferenceURL: "https://karpathy.ai",
+			},
+		},
+		ArtifactDir: artDir,
+	}
+
+	cfg := contracts.DefaultSettings()
+	cfg.OutputLanguage = "zh"
+	cfg.SummaryMode = "standard"
+	cfg.LLMModel = "gpt-6.1-sol"
+
+	res, err := New(client).Run(context.Background(), "sess-glossary", bundle, cfg, Callbacks{})
+	if err != nil {
+		t.Fatalf("Pipeline.Run failed: %v", err)
+	}
+
+	mu.Lock()
+	cleanPrompts := append([]string(nil), cleanerSysSeen...)
+	sumPrompts := append([]string(nil), summarySysSeen...)
+	mu.Unlock()
+
+	if len(cleanPrompts) != 1 {
+		t.Fatalf("expected 1 cleaner LLM request, got %d", len(cleanPrompts))
+	}
+	for _, token := range []string{"恩斯够 -> NSGo", "NSGo 原生桌面框架", "跨端 Go 原生桌面 UI 库", "Andrej Karpathy", "安德烈·卡帕西"} {
+		if !strings.Contains(cleanPrompts[0], token) {
+			t.Fatalf("cleaner system prompt missing verified glossary token %q:\n%s", token, cleanPrompts[0])
+		}
+	}
+
+	if len(sumPrompts) != 1 {
+		t.Fatalf("expected 1 summary LLM request, got %d", len(sumPrompts))
+	}
+	for _, token := range []string{"恩斯够 -> NSGo", "NSGo 原生桌面框架", "Andrej Karpathy", "安德烈·卡帕西"} {
+		if !strings.Contains(sumPrompts[0], token) {
+			t.Fatalf("summary system prompt missing verified glossary token %q:\n%s", token, sumPrompts[0])
+		}
+	}
+
+	if err := WriteArtifacts(artDir, bundle, res); err != nil {
+		t.Fatalf("WriteArtifacts failed: %v", err)
+	}
+	metaBytes, err := os.ReadFile(filepath.Join(artDir, "meta.json"))
+	if err != nil {
+		t.Fatalf("read meta.json failed: %v", err)
+	}
+	var meta ArtifactMeta
+	if err := json.Unmarshal(metaBytes, &meta); err != nil {
+		t.Fatalf("unmarshal meta.json failed: %v", err)
+	}
+	if len(meta.Glossary) != 2 {
+		t.Fatalf("expected 2 glossary entries persisted in meta.json, got %+v", meta.Glossary)
+	}
+	if meta.Glossary[0].Canonical != "NSGo" || meta.Glossary[0].Translation != "NSGo 原生桌面框架" {
+		t.Fatalf("unexpected glossary[0] in meta.json: %+v", meta.Glossary[0])
+	}
+	if meta.Glossary[1].Canonical != "Andrej Karpathy" || meta.Glossary[1].Translation != "安德烈·卡帕西" {
+		t.Fatalf("unexpected glossary[1] in meta.json: %+v", meta.Glossary[1])
+	}
+}
+
+type resolverStubLLM struct {
+	models map[string]contracts.LLMModelInfo
+	fn     func(ctx context.Context, req llm.ChatRequest, onDelta func(string)) (llm.ChatResponse, error)
+}
+
+func (r *resolverStubLLM) StreamChat(ctx context.Context, req llm.ChatRequest, onDelta func(string)) (llm.ChatResponse, error) {
+	return r.fn(ctx, req, onDelta)
+}
+
+func (r *resolverStubLLM) ResolveModel(modelID string) (contracts.LLMModelInfo, bool) {
+	m, ok := r.models[strings.ToLower(strings.TrimSpace(modelID))]
+	return m, ok
+}
+
+func TestPipelineDynamic1MContextSinglePassAndFastCleanerEffort(t *testing.T) {
+	var (
+		mu              sync.Mutex
+		summaryCalls    int
+		sectionCalls    int
+		summaryMaxToks  int
+		summaryEffort   string
+		cleanerEfforts  []string
+		cleanerMaxToks  []int
+	)
+
+	client := &resolverStubLLM{
+		models: map[string]contracts.LLMModelInfo{
+			"gpt-6.1-sol": {
+				ID:               "gpt-6.1-sol",
+				ContextWindow:    1050000,
+				MaxInputTokens:   922000,
+				MaxOutputTokens:  128000,
+				ToolCall:         true,
+				Reasoning:        true,
+				ReasoningEfforts: []string{"low", "medium", "high", "xhigh", "max"},
+			},
+		},
+		fn: func(ctx context.Context, req llm.ChatRequest, onDelta func(string)) (llm.ChatResponse, error) {
+			sys := req.Messages[0].Content
+			mu.Lock()
+			if strings.Contains(sys, "transcript copy-editor") || strings.Contains(sys, "校对与排版助手") {
+				cleanerEfforts = append(cleanerEfforts, req.ReasoningEffort)
+				cleanerMaxToks = append(cleanerMaxToks, req.MaxTokens)
+				mu.Unlock()
+				return llm.ChatResponse{
+					Content: "<transcript>\n[00:00] Cleaned transcript block.\n</transcript>",
+				}, nil
+			}
+			if strings.Contains(sys, "compact section summary") {
+				sectionCalls++
+				mu.Unlock()
+				return llm.ChatResponse{Content: "<summary>Section takeaway.</summary>"}, nil
+			}
+			summaryCalls++
+			summaryMaxToks = req.MaxTokens
+			summaryEffort = req.ReasoningEffort
+			mu.Unlock()
+
+			out := "<summary>\n## TL;DR\nSingle-pass 90k-rune summary on 1M context window.\n</summary>"
+			if onDelta != nil {
+				onDelta(out)
+			}
+			return llm.ChatResponse{Content: out}, nil
+		},
+	}
+
+	// Build a ~90,000-rune transcript (double the 45,000-rune unknown-model fallback).
+	sentence := "Distributed consensus and deterministic state machines keep storage replicas consistent across regions. "
+	var bigRaw strings.Builder
+	for len([]rune(bigRaw.String())) < 90000 {
+		bigRaw.WriteString(sentence)
+	}
+	bundle := &contracts.TranscriptBundle{
+		Meta: contracts.MediaMeta{
+			ID:           "1m-ctx",
+			Platform:     "youtube",
+			Title:        "1M Context Talk",
+			SourceMethod: "subtitles",
+			CreatedAt:    time.Now().UTC(),
+		},
+		RawText: bigRaw.String(),
+	}
+
+	cfg := contracts.DefaultSettings()
+	cfg.OutputLanguage = "en"
+	cfg.SummaryMode = "standard"
+	cfg.LLMModel = "gpt-6.1-sol"
+	cfg.LLMReasoningEffort = "high"
+
+	res, err := New(client, WithChunkCharLimit(30000)).Run(context.Background(), "sess-1m", bundle, cfg, Callbacks{})
+	if err != nil {
+		t.Fatalf("Pipeline.Run with 1M ModelResolver failed: %v", err)
+	}
+	if !strings.Contains(res.SummaryMarkdown, "Single-pass 90k-rune summary") {
+		t.Fatalf("unexpected summary: %q", res.SummaryMarkdown)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if sectionCalls != 0 || summaryCalls != 1 {
+		t.Fatalf("expected single-pass summary (0 section calls, 1 summary call) for 90k runes on 1M model, got sectionCalls=%d summaryCalls=%d", sectionCalls, summaryCalls)
+	}
+	if summaryMaxToks != 8192 || summaryEffort != "high" {
+		t.Fatalf("expected summary MaxTokens=8192 and ReasoningEffort=high, got maxTokens=%d effort=%q", summaryMaxToks, summaryEffort)
+	}
+	if len(cleanerEfforts) == 0 {
+		t.Fatalf("expected CleanTranscript calls")
+	}
+	for i, eff := range cleanerEfforts {
+		if eff != "low" {
+			t.Fatalf("expected CleanTranscript chunk %d to pick fast 'low' effort, got %q", i, eff)
+		}
+	}
+}

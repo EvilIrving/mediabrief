@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/EvilIrving/mediabrief/internal/contracts"
 	"github.com/EvilIrving/mediabrief/internal/llm"
 )
 
@@ -33,6 +34,82 @@ func NormalizeOutputLanguage(code string) string {
 	}
 }
 
+// FormatGlossaryPromptSection renders search-verified proper nouns and translation
+// decisions into a compact prompt section, or returns "" when glossary is empty.
+func FormatGlossaryPromptSection(glossary []contracts.GlossaryEntry, isCJK bool) string {
+	if len(glossary) == 0 {
+		return ""
+	}
+	var lines []string
+	for _, g := range glossary {
+		term := strings.TrimSpace(g.Term)
+		canonical := strings.TrimSpace(g.Canonical)
+		translation := strings.TrimSpace(g.Translation)
+		note := strings.TrimSpace(g.Note)
+		if term == "" && canonical == "" {
+			continue
+		}
+		if canonical == "" {
+			canonical = term
+		}
+		var item strings.Builder
+		item.WriteString("- ")
+		if term != "" && !strings.EqualFold(term, canonical) {
+			item.WriteString(term)
+			item.WriteString(" -> ")
+			item.WriteString(canonical)
+		} else {
+			item.WriteString(canonical)
+		}
+		if isCJK {
+			var extras []string
+			if translation != "" {
+				extras = append(extras, "标准译名："+translation)
+			}
+			if note != "" {
+				extras = append(extras, "备注："+note)
+			}
+			if len(extras) > 0 {
+				item.WriteString("（")
+				item.WriteString(strings.Join(extras, "；"))
+				item.WriteString("）")
+			}
+		} else {
+			var extras []string
+			if translation != "" {
+				extras = append(extras, "translation: "+translation)
+			}
+			if note != "" {
+				extras = append(extras, "note: "+note)
+			}
+			if len(extras) > 0 {
+				item.WriteString(" (")
+				item.WriteString(strings.Join(extras, "; "))
+				item.WriteString(")")
+			}
+		}
+		lines = append(lines, item.String())
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	if isCJK {
+		return "已检索核实的专有名词与标准译名表（修正同音误识、整理正文或撰写/翻译摘要时必须严格采用以下写法，不得自行臆造）：\n" + strings.Join(lines, "\n")
+	}
+	return "Search-verified glossary of proper nouns and canonical translations (strictly use these exact spellings and translations when fixing ASR homophones, cleaning transcript text, or writing/translating summaries):\n" + strings.Join(lines, "\n")
+}
+
+func appendGlossaryToMessages(msgs []llm.Message, glossary []contracts.GlossaryEntry, isCJK bool) []llm.Message {
+	section := FormatGlossaryPromptSection(glossary, isCJK)
+	if section == "" || len(msgs) == 0 {
+		return msgs
+	}
+	out := make([]llm.Message, len(msgs))
+	copy(out, msgs)
+	out[0].Content = strings.TrimSpace(out[0].Content) + "\n\n" + section
+	return out
+}
+
 // BuildStandardSummaryMessages constructs the high-signal structured summary prompt
 // (TL;DR, key takeaways with timestamps, notable quotes).
 func BuildStandardSummaryMessages(transcript, title, outputLang string) []llm.Message {
@@ -59,6 +136,13 @@ Hard rules:
 		{Role: "system", Content: sys},
 		{Role: "user", Content: user},
 	}
+}
+
+// BuildStandardSummaryMessagesWithGlossary constructs the standard summary prompt
+// enriched with search-verified proper nouns and canonical translations.
+func BuildStandardSummaryMessagesWithGlossary(transcript, title, outputLang string, glossary []contracts.GlossaryEntry) []llm.Message {
+	outLang := NormalizeOutputLanguage(outputLang)
+	return appendGlossaryToMessages(BuildStandardSummaryMessages(transcript, title, outLang), glossary, outLang != "en")
 }
 
 // BuildSectionSummaryMessages constructs a section summary prompt for oversized transcripts.
@@ -152,7 +236,7 @@ Hard output rules:
 
 // BuildCleanTranscriptMessages constructs the prompt for cleaning one transcript chunk
 // while preserving speaker perspective and [MM:SS] timestamp anchors.
-func BuildCleanTranscriptMessages(chunkText string, isCJK bool, prevTail string) []llm.Message {
+func BuildCleanTranscriptMessages(chunkText string, isCJK bool, prevTail string, glossary ...contracts.GlossaryEntry) []llm.Message {
 	var sys string
 	if isCJK {
 		sys = `你是专业的音视频转录文本校对与排版助手。请修正错别字、同音误识和标点，并按语义分段，同时保持说话原意。
@@ -172,6 +256,10 @@ Strict rules:
 3. Preserve [MM:SS] (or [HH:MM:SS]) timestamp markers at the start of each paragraph whenever timestamps exist in the input.
 4. Group 2–6 related sentences per paragraph (under ~400 characters when practical), separated by blank lines.
 5. Put ONLY the cleaned transcript between <transcript> and </transcript> tags; output nothing outside the tags and no markdown headings.`
+	}
+
+	if glossarySection := FormatGlossaryPromptSection(glossary, isCJK); glossarySection != "" {
+		sys += "\n\n" + glossarySection
 	}
 
 	userContent := chunkText

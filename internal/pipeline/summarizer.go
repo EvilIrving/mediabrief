@@ -39,6 +39,7 @@ func WithSummaryInputBudget(budget int) Option {
 	return func(p *Pipeline) {
 		if budget > 0 {
 			p.summaryInputBudget = budget
+			p.customSummaryBudget = true
 		}
 	}
 }
@@ -47,9 +48,10 @@ func WithSummaryInputBudget(budget int) Option {
 // streaming the structured summary immediately while cleaning the timestamped
 // transcript in parallel.
 type Pipeline struct {
-	llm                llm.Client
-	cleanerChunkLimit  int
-	summaryInputBudget int
+	llm                 llm.Client
+	cleanerChunkLimit   int
+	summaryInputBudget  int
+	customSummaryBudget bool
 }
 
 // New constructs a deterministic Pipeline backed by client.
@@ -93,6 +95,7 @@ func (p *Pipeline) Run(
 		mode = "standard"
 	}
 	model := strings.TrimSpace(cfg.LLMModel)
+	reasoningEffort := strings.TrimSpace(cfg.LLMReasoningEffort)
 
 	if cb.OnStageChange != nil {
 		cb.OnStageChange("summarizing")
@@ -114,7 +117,7 @@ func (p *Pipeline) Run(
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		summaryMD, promptDraft, summaryErr = p.runSummary(runCtx, sourceText, bundle.Meta.Title, outLang, mode, model, cb)
+		summaryMD, promptDraft, summaryErr = p.runSummary(runCtx, sourceText, bundle.Meta.Title, outLang, mode, model, reasoningEffort, bundle.Glossary, cb)
 		if summaryErr != nil {
 			cancel()
 		}
@@ -164,6 +167,49 @@ func (p *Pipeline) Run(
 	return result, nil
 }
 
+func (p *Pipeline) budgetForModel(model string) (inputBudgetRunes int, summaryMaxTokens int, sectionMaxTokens int) {
+	inputBudgetRunes = p.summaryInputBudget
+	if inputBudgetRunes <= 0 {
+		inputBudgetRunes = defaultSummaryInputBudgetRunes
+	}
+	summaryMaxTokens = 4000
+	sectionMaxTokens = 2000
+
+	resolver, ok := p.llm.(llm.ModelResolver)
+	if !ok {
+		return inputBudgetRunes, summaryMaxTokens, sectionMaxTokens
+	}
+	spec, found := resolver.ResolveModel(model)
+	if !found {
+		return inputBudgetRunes, summaryMaxTokens, sectionMaxTokens
+	}
+
+	if !p.customSummaryBudget {
+		availTokens := spec.MaxInputTokens
+		if availTokens <= 0 && spec.ContextWindow > 0 {
+			availTokens = spec.ContextWindow - max(spec.MaxOutputTokens, 8192)
+		}
+		if availTokens > 0 {
+			inputBudgetRunes = clampInt(availTokens*2/3, 24000, 400000)
+		}
+	}
+	if spec.MaxOutputTokens > 0 {
+		summaryMaxTokens = clampInt(8192, min(1024, spec.MaxOutputTokens), spec.MaxOutputTokens)
+		sectionMaxTokens = clampInt(3000, min(1024, spec.MaxOutputTokens), spec.MaxOutputTokens)
+	}
+	return inputBudgetRunes, summaryMaxTokens, sectionMaxTokens
+}
+
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
 func (p *Pipeline) runSummary(
 	ctx context.Context,
 	source string,
@@ -171,12 +217,14 @@ func (p *Pipeline) runSummary(
 	outputLang string,
 	mode string,
 	model string,
+	reasoningEffort string,
+	glossary []contracts.GlossaryEntry,
 	cb Callbacks,
 ) (summaryMD, promptDraft string, err error) {
 	if mode == "two_step" {
-		return p.runTwoStepSummary(ctx, source, title, outputLang, model, cb)
+		return p.runTwoStepSummary(ctx, source, title, outputLang, model, reasoningEffort, glossary, cb)
 	}
-	md, err := p.runStandardSummary(ctx, source, title, outputLang, model, cb.OnSummaryDelta)
+	md, err := p.runStandardSummary(ctx, source, title, outputLang, model, reasoningEffort, glossary, cb.OnSummaryDelta)
 	return md, "", err
 }
 
@@ -186,27 +234,32 @@ func (p *Pipeline) runStandardSummary(
 	title string,
 	outputLang string,
 	model string,
+	reasoningEffort string,
+	glossary []contracts.GlossaryEntry,
 	onDelta func(string),
 ) (string, error) {
 	temp := 0.25
-	if len([]rune(source)) <= p.summaryInputBudget {
-		msgs := BuildStandardSummaryMessages(source, title, outputLang)
-		return p.streamTaggedSummary(ctx, msgs, model, 4000, temp, onDelta)
+	isCJK := outputLang != "en"
+	inputBudget, summaryMaxTokens, sectionMaxTokens := p.budgetForModel(model)
+	if len([]rune(source)) <= inputBudget {
+		msgs := BuildStandardSummaryMessagesWithGlossary(source, title, outputLang, glossary)
+		return p.streamTaggedSummary(ctx, msgs, model, reasoningEffort, summaryMaxTokens, temp, onDelta)
 	}
 
 	// Oversized transcript: map-reduce section summaries, then stream integrated final summary.
-	chunks := splitOversizedBlock(source, p.summaryInputBudget)
+	chunks := splitOversizedBlock(source, inputBudget)
 	sectionSummaries := make([]string, 0, len(chunks))
 	for i, chunk := range chunks {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		msgs := BuildSectionSummaryMessages(chunk, outputLang, i+1, len(chunks))
+		msgs := appendGlossaryToMessages(BuildSectionSummaryMessages(chunk, outputLang, i+1, len(chunks)), glossary, isCJK)
 		resp, err := p.llm.StreamChat(ctx, llm.ChatRequest{
-			Model:       model,
-			Messages:    msgs,
-			MaxTokens:   2000,
-			Temperature: &temp,
+			Model:           model,
+			Messages:        msgs,
+			MaxTokens:       sectionMaxTokens,
+			Temperature:     &temp,
+			ReasoningEffort: reasoningEffort,
 		}, nil)
 		if err != nil {
 			return "", fmt.Errorf("summarize section %d/%d: %w", i+1, len(chunks), err)
@@ -218,8 +271,8 @@ func (p *Pipeline) runStandardSummary(
 	}
 
 	combined := strings.Join(sectionSummaries, "\n\n---\n\n")
-	integrateMsgs := BuildIntegrateSummaryMessages(combined, title, outputLang)
-	return p.streamTaggedSummary(ctx, integrateMsgs, model, 4000, temp, onDelta)
+	integrateMsgs := appendGlossaryToMessages(BuildIntegrateSummaryMessages(combined, title, outputLang), glossary, isCJK)
+	return p.streamTaggedSummary(ctx, integrateMsgs, model, reasoningEffort, summaryMaxTokens, temp, onDelta)
 }
 
 func (p *Pipeline) runTwoStepSummary(
@@ -228,24 +281,29 @@ func (p *Pipeline) runTwoStepSummary(
 	title string,
 	outputLang string,
 	model string,
+	reasoningEffort string,
+	glossary []contracts.GlossaryEntry,
 	cb Callbacks,
 ) (summaryMD, promptDraft string, err error) {
 	if cb.OnStageChange != nil {
 		cb.OnStageChange("drafting_prompt")
 	}
+	isCJK := outputLang != "en"
+	inputBudget, summaryMaxTokens, sectionMaxTokens := p.budgetForModel(model)
 	preview := source
-	if r := []rune(preview); len(r) > p.summaryInputBudget {
-		half := p.summaryInputBudget / 2
+	if r := []rune(preview); len(r) > inputBudget {
+		half := inputBudget / 2
 		preview = string(r[:half]) + "\n\n[...]\n\n" + string(r[len(r)-half:])
 	}
 
 	draftTemp := 0.3
-	draftMsgs := BuildTwoStepDraftMessages(preview, title, outputLang)
+	draftMsgs := appendGlossaryToMessages(BuildTwoStepDraftMessages(preview, title, outputLang), glossary, isCJK)
 	draftResp, err := p.llm.StreamChat(ctx, llm.ChatRequest{
-		Model:       model,
-		Messages:    draftMsgs,
-		MaxTokens:   2000,
-		Temperature: &draftTemp,
+		Model:           model,
+		Messages:        draftMsgs,
+		MaxTokens:       sectionMaxTokens,
+		Temperature:     &draftTemp,
+		ReasoningEffort: reasoningEffort,
 	}, nil)
 	if err != nil {
 		return "", "", fmt.Errorf("two-step draft prompt: %w", err)
@@ -253,7 +311,7 @@ func (p *Pipeline) runTwoStepSummary(
 	promptDraft = strings.TrimSpace(stripOuterCodeFence(draftResp.Content))
 	if promptDraft == "" {
 		// Fallback to standard summary if Step 1 returned empty.
-		md, sErr := p.runStandardSummary(ctx, source, title, outputLang, model, cb.OnSummaryDelta)
+		md, sErr := p.runStandardSummary(ctx, source, title, outputLang, model, reasoningEffort, glossary, cb.OnSummaryDelta)
 		return md, "", sErr
 	}
 	if cb.OnPromptDraft != nil {
@@ -266,17 +324,18 @@ func (p *Pipeline) runTwoStepSummary(
 
 	// Step 2: execute custom prompt (truncate input safely only if oversized).
 	execSource := source
-	if r := []rune(execSource); len(r) > p.summaryInputBudget {
+	if r := []rune(execSource); len(r) > inputBudget {
 		// Condense sections first if the source exceeds single-call budget.
-		chunks := splitOversizedBlock(source, p.summaryInputBudget)
+		chunks := splitOversizedBlock(source, inputBudget)
 		secTemp := 0.25
 		var sections []string
 		for i, ch := range chunks {
 			resp, sErr := p.llm.StreamChat(ctx, llm.ChatRequest{
-				Model:       model,
-				Messages:    BuildSectionSummaryMessages(ch, outputLang, i+1, len(chunks)),
-				MaxTokens:   2000,
-				Temperature: &secTemp,
+				Model:           model,
+				Messages:        appendGlossaryToMessages(BuildSectionSummaryMessages(ch, outputLang, i+1, len(chunks)), glossary, isCJK),
+				MaxTokens:       sectionMaxTokens,
+				Temperature:     &secTemp,
+				ReasoningEffort: reasoningEffort,
 			}, nil)
 			if sErr != nil {
 				return "", promptDraft, sErr
@@ -289,8 +348,8 @@ func (p *Pipeline) runTwoStepSummary(
 	}
 
 	execTemp := 0.25
-	execMsgs := BuildTwoStepExecuteMessages(promptDraft, execSource, outputLang)
-	summaryMD, err = p.streamTaggedSummary(ctx, execMsgs, model, 4000, execTemp, cb.OnSummaryDelta)
+	execMsgs := appendGlossaryToMessages(BuildTwoStepExecuteMessages(promptDraft, execSource, outputLang), glossary, isCJK)
+	summaryMD, err = p.streamTaggedSummary(ctx, execMsgs, model, reasoningEffort, summaryMaxTokens, execTemp, cb.OnSummaryDelta)
 	return summaryMD, promptDraft, err
 }
 
@@ -298,16 +357,18 @@ func (p *Pipeline) streamTaggedSummary(
 	ctx context.Context,
 	msgs []llm.Message,
 	model string,
+	reasoningEffort string,
 	maxTokens int,
 	temperature float64,
 	onDelta func(string),
 ) (string, error) {
 	filter := newTagStreamFilter("summary", onDelta)
 	resp, err := p.llm.StreamChat(ctx, llm.ChatRequest{
-		Model:       model,
-		Messages:    msgs,
-		MaxTokens:   maxTokens,
-		Temperature: &temperature,
+		Model:           model,
+		Messages:        msgs,
+		MaxTokens:       maxTokens,
+		Temperature:     &temperature,
+		ReasoningEffort: reasoningEffort,
 	}, func(delta string) {
 		filter.Write(delta)
 	})

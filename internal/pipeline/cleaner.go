@@ -43,6 +43,17 @@ func cleanTranscriptWithLimit(ctx context.Context, client llm.Client, bundle *co
 	cleanedParts := make([]string, 0, len(chunks))
 	temp := 0.1
 
+	chunkMaxTokens := 4096
+	cleanerEffort := ""
+	if resolver, ok := client.(llm.ModelResolver); ok {
+		if spec, found := resolver.ResolveModel(model); found {
+			if spec.MaxOutputTokens > 0 && spec.MaxOutputTokens < chunkMaxTokens {
+				chunkMaxTokens = spec.MaxOutputTokens
+			}
+			cleanerEffort = fastCleanerEffort(spec)
+		}
+	}
+
 	for i, chunk := range chunks {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -52,12 +63,13 @@ func cleanTranscriptWithLimit(ctx context.Context, client llm.Client, bundle *co
 			prevTail = tailRunes(chunks[i-1], 90)
 		}
 
-		msgs := BuildCleanTranscriptMessages(chunk, isCJK, prevTail)
+		msgs := BuildCleanTranscriptMessages(chunk, isCJK, prevTail, bundle.Glossary...)
 		resp, err := client.StreamChat(ctx, llm.ChatRequest{
-			Model:       model,
-			Messages:    msgs,
-			MaxTokens:   4096,
-			Temperature: &temp,
+			Model:           model,
+			Messages:        msgs,
+			MaxTokens:       chunkMaxTokens,
+			Temperature:     &temp,
+			ReasoningEffort: cleanerEffort,
 		}, nil)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -323,4 +335,18 @@ func tailRunes(s string, n int) string {
 		return string(r)
 	}
 	return string(r[len(r)-n:])
+}
+
+func fastCleanerEffort(spec contracts.LLMModelInfo) string {
+	if !spec.Reasoning || len(spec.ReasoningEfforts) == 0 {
+		return ""
+	}
+	for _, preferred := range []string{"none", "minimal", "low"} {
+		for _, supported := range spec.ReasoningEfforts {
+			if strings.EqualFold(supported, preferred) {
+				return supported
+			}
+		}
+	}
+	return ""
 }

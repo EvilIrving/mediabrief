@@ -31,8 +31,9 @@ type ArtifactMeta struct {
 	Channel            string    `json:"channel,omitempty"`
 	DurationSec        float64   `json:"duration_sec,omitempty"`
 	Language           string    `json:"language,omitempty"`
-	SourceMethod       string    `json:"source_method"`
-	OutputLanguage     string    `json:"output_language,omitempty"`
+	SourceMethod       string                    `json:"source_method"`
+	Glossary           []contracts.GlossaryEntry `json:"glossary,omitempty"`
+	OutputLanguage     string                    `json:"output_language,omitempty"`
 	SummaryMode        string    `json:"summary_mode,omitempty"`
 	Model              string    `json:"model,omitempty"`
 	SourceSHA256       string    `json:"source_sha256"`
@@ -124,6 +125,7 @@ func WriteArtifacts(artifactDir string, bundle *contracts.TranscriptBundle, summ
 		DurationSec:        bundle.Meta.DurationSec,
 		Language:           bundle.Meta.Language,
 		SourceMethod:       bundle.Meta.SourceMethod,
+		Glossary:           bundle.Glossary,
 		SourceSHA256:       sha256Hex(sourceBytes),
 		TranscriptSHA256:   sha256Hex(transcriptBytes),
 		SummarySHA256:      sha256Hex(summaryBytes),
