@@ -159,15 +159,23 @@ func TestProbeURL_SuccessAndFailure(t *testing.T) {
 	if !strings.Contains(joinedArgs, "--cookies-from-browser chrome") || !strings.Contains(joinedArgs, "--proxy http://127.0.0.1:7890") {
 		t.Errorf("expected cookie & proxy args in %q", joinedArgs)
 	}
+	if strings.Contains(joinedArgs, "player_client=") {
+		t.Errorf("authenticated YouTube call must not override player_client: %q", joinedArgs)
+	}
 
-	// Failure path classifies cookie error properly.
-	errClient := newTestClientWithFakeYTDLP(t, func(_ context.Context, _ string, _ []string, _ ExecOptions) (ExecResult, error) {
+	// Unauthenticated YouTube includes fallback player_client args and classifies cookie error properly when all fail.
+	var unauthArgs []string
+	errClient := newTestClientWithFakeYTDLP(t, func(_ context.Context, _ string, args []string, _ ExecOptions) (ExecResult, error) {
+		unauthArgs = append([]string(nil), args...)
 		return ExecResult{
 			Stderr:   "ERROR: [youtube] xyz: Sign in to confirm you're not a bot",
 			ExitCode: 1,
 		}, errors.New("exit 1")
 	})
 	_, err = errClient.ProbeURL(context.Background(), "https://www.youtube.com/watch?v=xyz", YTDLPOptions{})
+	if !strings.Contains(strings.Join(unauthArgs, " "), "--extractor-args youtube:player_client=default,ios_producer,web_embedded") {
+		t.Errorf("expected unauthenticated YouTube fallback player_client args in %v", unauthArgs)
+	}
 	var me *MediaError
 	if !errors.As(err, &me) || me.Kind != ErrKindNeedCookie {
 		t.Fatalf("expected MediaError(need_cookie), got %v", err)
@@ -246,6 +254,10 @@ func TestDownloadAudio_AndNormalizeToWAV16k(t *testing.T) {
 	if filepath.Base(audioPath) != "audio.m4a" || meta.Platform != "xiaoyuzhou" || meta.Title != "Podcast Ep 1" {
 		t.Errorf("unexpected DownloadAudio result: path=%q meta=%+v", audioPath, meta)
 	}
+	sidecar, ok := LoadAudioSidecarMeta(audioPath)
+	if !ok || sidecar.ID != "ep1" || sidecar.Platform != "xiaoyuzhou" || sidecar.Title != "Podcast Ep 1" || sidecar.DurationSec != 120 {
+		t.Errorf("unexpected LoadAudioSidecarMeta: ok=%v sidecar=%+v", ok, sidecar)
+	}
 
 	wavOut := filepath.Join(outDir, "normalized.wav")
 	if err := client.NormalizeToWAV16k(context.Background(), audioPath, wavOut); err != nil {
@@ -291,11 +303,18 @@ func TestRunCustomYTDLP_Sanitization(t *testing.T) {
 }
 
 func TestDetectCookieBrowsersForOS_DarwinAndWindows(t *testing.T) {
-	// macOS test
+	// macOS test: empty Crashpad directory without Cookies DB must NOT be falsely detected.
 	macHome := t.TempDir()
 	chromeDir := filepath.Join(macHome, "Library", "Application Support", "Google", "Chrome")
+	edgeEmptyDir := filepath.Join(macHome, "Library", "Application Support", "Microsoft Edge")
 	safariCookies := filepath.Join(macHome, "Library", "Cookies", "Cookies.binarycookies")
-	if err := os.MkdirAll(chromeDir, 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(chromeDir, "Default"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(edgeEmptyDir, "Crashpad"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileAtomic(filepath.Join(chromeDir, "Default", "Cookies"), []byte("sqlite"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := WriteFileAtomic(safariCookies, []byte("cook"), 0o644); err != nil {
@@ -307,6 +326,9 @@ func TestDetectCookieBrowsersForOS_DarwinAndWindows(t *testing.T) {
 	for _, o := range macOpts {
 		if o.ID == "chrome" && o.Detected && o.Recommended {
 			foundChrome = true
+		}
+		if o.ID == "edge" && o.Detected {
+			t.Errorf("empty Edge Crashpad directory without Cookies DB must not be marked Detected: %+v", o)
 		}
 		if o.ID == "safari" && o.Detected && !o.Recommended {
 			foundSafari = true
@@ -320,10 +342,10 @@ func TestDetectCookieBrowsersForOS_DarwinAndWindows(t *testing.T) {
 	winHome := t.TempDir()
 	localApp := filepath.Join(winHome, "AppData", "Local")
 	roamApp := filepath.Join(winHome, "AppData", "Roaming")
-	if err := os.MkdirAll(filepath.Join(localApp, "Google", "Chrome", "User Data"), 0o755); err != nil {
+	if err := WriteFileAtomic(filepath.Join(localApp, "Google", "Chrome", "User Data", "Default", "Network", "Cookies"), []byte("sqlite"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(roamApp, "Mozilla", "Firefox", "Profiles"), 0o755); err != nil {
+	if err := WriteFileAtomic(filepath.Join(roamApp, "Mozilla", "Firefox", "Profiles", "abc.default-release", "cookies.sqlite"), []byte("sqlite"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 

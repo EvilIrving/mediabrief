@@ -359,7 +359,7 @@ func (c *Client) ProbeURL(ctx context.Context, rawURL string, opts YTDLPOptions)
 		return ProbeResult{}, err
 	}
 	args := []string{"--dump-single-json", "--no-warnings", "--skip-download", "--no-playlist"}
-	args = append(args, c.buildCommonArgs(opts)...)
+	args = append(args, c.buildCommonArgs(rawURL, opts)...)
 	args = append(args, rawURL)
 
 	timeout := opts.Timeout
@@ -489,7 +489,7 @@ func (c *Client) FetchSubtitles(ctx context.Context, rawURL string, opts YTDLPOp
 		"--sub-langs", langArg,
 		"-o", outTpl,
 	}
-	args = append(args, c.buildCommonArgs(opts)...)
+	args = append(args, c.buildCommonArgs(rawURL, opts)...)
 	args = append(args, rawURL)
 
 	timeout := opts.Timeout
@@ -568,7 +568,7 @@ func (c *Client) DownloadAudio(ctx context.Context, rawURL, outDir string, opts 
 		"--write-info-json",
 		"-o", outTpl,
 	}
-	args = append(args, c.buildCommonArgs(opts)...)
+	args = append(args, c.buildCommonArgs(rawURL, opts)...)
 	args = append(args, rawURL)
 
 	timeout := opts.Timeout
@@ -669,12 +669,26 @@ func expandUserPath(raw string) string {
 	return p
 }
 
-func (c *Client) buildCommonArgs(opts YTDLPOptions) []string {
+func hasExtractorArgs(extra []string) bool {
+	for _, a := range extra {
+		low := strings.ToLower(strings.TrimSpace(a))
+		if low == "--extractor-args" || strings.HasPrefix(low, "--extractor-args=") {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Client) buildCommonArgs(rawURL string, opts YTDLPOptions) []string {
 	var args []string
-	if cookieFile := expandUserPath(opts.CookieFile); cookieFile != "" {
+	cookieFile := expandUserPath(opts.CookieFile)
+	cookieBrowser := strings.TrimSpace(opts.CookieBrowser)
+	if cookieFile != "" {
 		args = append(args, "--cookies", cookieFile)
-	} else if cookieBrowser := strings.TrimSpace(opts.CookieBrowser); cookieBrowser != "" {
+	} else if cookieBrowser != "" {
 		args = append(args, "--cookies-from-browser", cookieBrowser)
+	} else if DetectPlatform(rawURL, "") == "youtube" && !hasExtractorArgs(opts.ExtraArgs) {
+		args = append(args, "--extractor-args", "youtube:player_client=default,ios_producer,web_embedded")
 	}
 	if opts.ProxyURL != "" {
 		args = append(args, "--proxy", opts.ProxyURL)
@@ -694,6 +708,32 @@ func (c *Client) buildCommonArgs(opts YTDLPOptions) []string {
 		}
 	}
 	return args
+}
+
+func LoadAudioSidecarMeta(inputPath string) (contracts.MediaMeta, bool) {
+	p := strings.TrimSpace(inputPath)
+	if p == "" {
+		return contracts.MediaMeta{}, false
+	}
+	sidecar := strings.TrimSuffix(p, filepath.Ext(p)) + ".info.json"
+	data, err := os.ReadFile(sidecar)
+	if err != nil {
+		return contracts.MediaMeta{}, false
+	}
+	pr, err := parseProbeJSON(data, "")
+	if err != nil || (pr.ID == "" && pr.Title == "" && pr.URL == "") {
+		return contracts.MediaMeta{}, false
+	}
+	return contracts.MediaMeta{
+		ID:          pr.ID,
+		URL:         pr.URL,
+		Platform:    pr.Platform,
+		Title:       pr.Title,
+		Channel:     pr.Channel,
+		DurationSec: pr.DurationSec,
+		Language:    pr.Language,
+		LocalPath:   p,
+	}, true
 }
 
 func loadInfoJSONMeta(dir, fallbackURL, sourceMethod string) contracts.MediaMeta {
