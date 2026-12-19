@@ -79,17 +79,29 @@ func (a *AppState) workspaceHeader(cx *core.Scope) core.Node {
 						return core.Style{Color: colors.Text()}
 					},
 				},
-				core.Text{
-					TestID:   "workspace-header-platform",
-					Content:  a.sessionPlatformLabel(sess.Platform),
-					MaxLines: 1,
+				core.View{
 					Style: core.Style{
-						FontSize:   11,
-						FontWeight: ui.Regular,
-						FlexShrink: core.NoShrink,
+						Padding:      core.Symmetric(2, 7),
+						CornerRadius: 5,
+						FlexShrink:   core.NoShrink,
 					},
 					StyleFunc: func() core.Style {
-						return core.Style{Color: colors.TextMuted()}
+						return core.Style{Background: ui.Alpha(colors.Text(), 0.06)}
+					},
+					Children: []core.Node{
+						core.Text{
+							TestID:   "workspace-header-platform",
+							Content:  a.sessionPlatformLabel(sess.Platform),
+							MaxLines: 1,
+							Style: core.Style{
+								FontSize:   11,
+								FontWeight: ui.Medium,
+								FlexShrink: core.NoShrink,
+							},
+							StyleFunc: func() core.Style {
+								return core.Style{Color: colors.TextMuted()}
+							},
+						},
 					},
 				},
 			},
@@ -97,40 +109,143 @@ func (a *AppState) workspaceHeader(cx *core.Scope) core.Node {
 	})
 }
 
-// workspaceHeaderActions renders trailing toolbar actions for the 48pt unified
-// titlebar. Returns nil on Empty Start or when no reader content is ready.
 func (a *AppState) workspaceHeaderActions(cx *core.Scope) []core.Node {
-	return []core.Node{
-		region(cx, func() string {
-			a.track()
-			if a.showingSettings {
-				return "settings"
-			}
-			sess := a.activeSession()
-			if sess == nil || (sess.Bundle == nil && sess.Summary == nil) {
-				return "none"
-			}
-			return fmt.Sprintf("reader|%s|%s", sess.ID, a.settings.UILanguage)
-		}, func(cx *core.Scope) core.Node {
-			if a.showingSettings {
-				return nil
-			}
-			sess := a.activeSession()
-			if sess == nil || (sess.Bundle == nil && sess.Summary == nil) {
-				return nil
-			}
-			return ui.IconButton{
-				Icon:     lucide.PanelRight,
-				Label:    a.tr("切换阅读分栏", "Toggle Reader"),
-				Shortcut: "mod+shift+\\",
-				Selected: func() bool { a.track(); return a.readerOpen },
-				TestID:   "toggle-reader-btn",
-				Size:     28,
-				IconSize: 15,
-				OnPress:  a.toggleReaderPane,
-			}
-		}),
+	colors := themeOf(cx)
+	hairline := func() core.Node {
+		return core.View{
+			Style: core.Style{
+				Width:      core.Pt(1),
+				Height:     core.Pt(14),
+				Margin:     core.Symmetric(0, 2),
+				FlexShrink: core.NoShrink,
+			},
+			StyleFunc: func() core.Style {
+				return core.Style{Background: colors.Border()}
+			},
+		}
 	}
+
+	// Keep segmented ui.Tabs mounted across readerTab transitions so its sliding capsule animates smoothly.
+	tabsNode := region(cx, func() string {
+		a.track()
+		if a.showingSettings {
+			return "settings"
+		}
+		sess := a.activeSession()
+		if sess == nil || !a.readerOpen || (sess.Bundle == nil && sess.Summary == nil) {
+			return "hidden"
+		}
+		return fmt.Sprintf("tabs|%s|%s", sess.ID, a.settings.UILanguage)
+	}, func(cx *core.Scope) core.Node {
+		if a.showingSettings {
+			return nil
+		}
+		sess := a.activeSession()
+		if sess == nil || !a.readerOpen || (sess.Bundle == nil && sess.Summary == nil) {
+			return nil
+		}
+		return core.View{
+			Desktop: core.DesktopViewProps{WindowDrag: core.WindowDragOff},
+			Style:   core.Style{Direction: core.Row, AlignItems: core.AlignCenter, FlexShrink: core.NoShrink},
+			Children: []core.Node{
+				ui.Tabs[string]{
+					Variant:  ui.TabsSegmented,
+					Size:     ui.SizeSmall,
+					TestID:   "reader-tabs",
+					Value:    func() string { a.track(); return a.readerTab },
+					OnChange: a.setReaderTab,
+					Options: []ui.Option[string]{
+						{Value: "summary", Label: a.tr("摘要", "Summary"), TestID: "reader-tab-summary"},
+						{Value: "transcript", Label: a.tr("逐字稿", "Transcript"), TestID: "reader-tab-transcript"},
+						{Value: "artifacts", Label: a.tr("产物", "Artifacts"), TestID: "reader-tab-artifacts"},
+					},
+				},
+			},
+		}
+	})
+
+	actionsNode := region(cx, func() string {
+		a.track()
+		if a.showingSettings {
+			return "settings"
+		}
+		sess := a.activeSession()
+		if sess == nil || (sess.Bundle == nil && sess.Summary == nil) {
+			return "none"
+		}
+		return fmt.Sprintf("actions|%s|%v|%s|%s|%v", sess.ID, a.readerOpen, a.readerTab, a.settings.UILanguage, cx.Env().OS())
+	}, func(cx *core.Scope) core.Node {
+		if a.showingSettings {
+			return nil
+		}
+		sess := a.activeSession()
+		if sess == nil || (sess.Bundle == nil && sess.Summary == nil) {
+			return nil
+		}
+		var items []core.Node
+		if a.readerOpen {
+			items = append(items, hairline())
+			if a.readerTab != "artifacts" {
+				copyLabel := a.tr("复制摘要", "Copy Summary")
+				if a.readerTab == "transcript" {
+					copyLabel = a.tr("复制逐字稿", "Copy Transcript")
+				}
+				items = append(items, ui.IconButton{
+					Icon:     lucide.Copy,
+					Label:    copyLabel,
+					TestID:   "reader-copy-btn",
+					Size:     28,
+					IconSize: 14.5,
+					Tint:     colors.TextMuted,
+					OnPress:  a.copyActiveContent,
+				})
+			}
+			items = append(items,
+				ui.IconButton{
+					Icon:     lucide.Download,
+					Label:    a.tr("导出 Markdown", "Export Markdown"),
+					TestID:   "reader-export-btn",
+					Size:     28,
+					IconSize: 14.5,
+					Tint:     colors.TextMuted,
+					OnPress:  a.exportActiveMarkdown,
+				},
+				ui.IconButton{
+					Icon:     lucide.FolderOpen,
+					Label:    a.revealFolderLabel(cx),
+					TestID:   "reader-open-dir-btn",
+					Size:     28,
+					IconSize: 14.5,
+					Tint:     colors.TextMuted,
+					OnPress:  a.openActiveArtifactDir,
+				},
+				hairline(),
+			)
+		}
+		toggleLabel := a.tr("展开阅读分栏", "Show Reader")
+		toggleTint := colors.TextMuted
+		if a.readerOpen {
+			toggleLabel = a.tr("收起阅读分栏", "Hide Reader")
+			toggleTint = colors.Text
+		}
+		items = append(items, ui.IconButton{
+			Icon:     lucide.PanelRight,
+			Label:    toggleLabel,
+			Shortcut: "mod+shift+\\",
+			TestID:   "toggle-reader-btn",
+			Size:     28,
+			IconSize: 15,
+			Tint:     toggleTint,
+			OnPress:  a.toggleReaderPane,
+		})
+		return core.View{
+			Desktop:  core.DesktopViewProps{WindowDrag: core.WindowDragOff},
+			Style:    core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 2, FlexShrink: core.NoShrink},
+			Children: items,
+		}
+	})
+
+	return []core.Node{tabsNode, actionsNode}
 }
 
 func (a *AppState) chatTimelineKey() string {
@@ -161,13 +276,13 @@ func (a *AppState) chatPane(cx *core.Scope) core.Node {
 	headerRegion := region(cx, func() string {
 		a.track()
 		sess := a.activeSession()
-		if sess == nil {
+		if sess == nil || sess.Status == contracts.StatusReady || sess.Status == contracts.StatusIdle {
 			return "none"
 		}
 		return fmt.Sprintf("%s|%s|%v|%v|%s", sess.ID, sess.Status, sess.Bundle != nil, sess.Summary != nil, a.settings.UILanguage)
 	}, func(cx *core.Scope) core.Node {
 		sess := a.activeSession()
-		if sess == nil {
+		if sess == nil || sess.Status == contracts.StatusReady || sess.Status == contracts.StatusIdle {
 			return nil
 		}
 		return a.sessionHeader(cx, colors, sess)
@@ -196,9 +311,9 @@ func (a *AppState) chatPane(cx *core.Scope) core.Node {
 
 	actionBtnRegion := region(cx, func() string {
 		a.track()
-		return fmt.Sprintf("%v|%s", a.isRunning, a.settings.UILanguage)
+		return fmt.Sprintf("%s|%v|%s", a.activeSessionID, a.isActiveSessionRunning(), a.settings.UILanguage)
 	}, func(cx *core.Scope) core.Node {
-		if a.isRunning {
+		if a.isActiveSessionRunning() {
 			return ui.Tooltip{
 				Text: a.tr("停止当前任务", "Stop active run"),
 				Trigger: base.Button{

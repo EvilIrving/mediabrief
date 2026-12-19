@@ -20,83 +20,9 @@ func (a *AppState) revealFolderLabel(cx *core.Scope) string {
 }
 
 // readerPane renders S03 (Split Chat + Streaming Summary) & S04 (Transcript & Artifacts)
-// as a flush split pane separated naturally by ResizablePanelGroup's hairline divider.
+// as a flush split pane under the unified 48pt workspace toolbar.
 func (a *AppState) readerPane(cx *core.Scope) core.Node {
 	colors := themeOf(cx)
-
-	// Keep reader-topbar mounted across tab changes so ui.Tabs plays its native sliding capsule animation.
-	topBar := region(cx, func() string {
-		a.track()
-		return fmt.Sprintf("%s|%v", a.settings.UILanguage, cx.Env().OS())
-	}, func(cx *core.Scope) core.Node {
-		toolbarBtn := func(id, label string, icon func() *core.SVG, onPress func()) core.Node {
-			return base.Button{
-				TestID:  id,
-				Label:   label,
-				OnPress: func(core.PressEvent) { onPress() },
-				Style: core.Style{
-					Direction:      core.Row,
-					AlignItems:     core.AlignCenter,
-					JustifyContent: core.JustifyCenter,
-					Gap:            5,
-					Height:         core.Pt(26),
-					Padding:        core.Symmetric(0, 8),
-					CornerRadius:   radiusControl,
-					FlexShrink:     core.NoShrink,
-				},
-				StyleFunc: func() core.Style {
-					return core.Style{
-						Background: core.RGBA(0, 0),
-						Hover:      &core.Style{Background: colors.Surface2()},
-						Active:     &core.Style{Background: colors.Surface3()},
-					}
-				},
-				Children: []core.Node{
-					ui.Icon(icon, 12.5, colors.TextMuted),
-					bodyText(label, 11.5, ui.Medium, colors.Text),
-				},
-			}
-		}
-
-		return core.View{
-			TestID: "reader-topbar",
-			Style: core.Style{
-				Direction:      core.Row,
-				AlignItems:     core.AlignCenter,
-				JustifyContent: core.JustifySpaceBetween,
-				Height:         core.Pt(44),
-				Padding:        core.Symmetric(0, 14),
-				Gap:            8,
-				Borders:        core.Edges{Bottom: 1},
-				FlexShrink:     core.NoShrink,
-			},
-			StyleFunc: func() core.Style {
-				return core.Style{Background: colors.Surface(), BorderColor: colors.Border()}
-			},
-			Children: []core.Node{
-				ui.Tabs[string]{
-					Variant:  ui.TabsSegmented,
-					Size:     ui.SizeSmall,
-					TestID:   "reader-tabs",
-					Value:    func() string { a.track(); return a.readerTab },
-					OnChange: a.setReaderTab,
-					Options: []ui.Option[string]{
-						{Value: "summary", Label: a.tr("摘要", "Summary"), TestID: "reader-tab-summary"},
-						{Value: "transcript", Label: a.tr("逐字稿", "Transcript"), TestID: "reader-tab-transcript"},
-						{Value: "artifacts", Label: a.tr("产物", "Artifacts"), TestID: "reader-tab-artifacts"},
-					},
-				},
-				core.View{
-					Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Gap: 2, FlexShrink: core.NoShrink},
-					Children: []core.Node{
-						toolbarBtn("reader-copy-btn", a.tr("复制", "Copy"), lucide.Copy, a.copyActiveContent),
-						toolbarBtn("reader-export-btn", a.tr("导出 MD", "Export MD"), lucide.Download, a.exportActiveMarkdown),
-						toolbarBtn("reader-open-dir-btn", a.revealFolderLabel(cx), lucide.FolderOpen, a.openActiveArtifactDir),
-					},
-				},
-			},
-		}
-	})
 
 	bodyRegion := region(cx, func() string {
 		a.track()
@@ -126,7 +52,6 @@ func (a *AppState) readerPane(cx *core.Scope) core.Node {
 			return core.Style{Background: colors.Surface()}
 		},
 		Children: []core.Node{
-			topBar,
 			bodyRegion,
 		},
 	}
@@ -145,14 +70,15 @@ func (a *AppState) readerSummaryTab(cx *core.Scope, colors ThemeTokens) core.Nod
 			mdLen = len(sess.Summary.SummaryMarkdown)
 			model = sess.Summary.Model
 		}
-		return fmt.Sprintf("%s|%s|%d|%s|%s", sess.ID, sess.Status, mdLen, model, a.settings.UILanguage)
+		running := a.isSessionRunning(sess.ID)
+		return fmt.Sprintf("%s|%s|%v|%d|%s|%s", sess.ID, sess.Status, running, mdLen, model, a.settings.UILanguage)
 	}, func(cx *core.Scope) core.Node {
 		sess := a.activeSession()
 		if sess == nil {
 			return nil
 		}
 		var children []core.Node
-		if sess.Status == contracts.StatusSummarizing {
+		if sess.Status == contracts.StatusSummarizing && a.isSessionRunning(sess.ID) {
 			children = append(children, core.View{
 				TestID: "summary-streaming-banner",
 				Style: core.Style{
@@ -543,7 +469,7 @@ func (a *AppState) readerArtifactsTab(cx *core.Scope, colors ThemeTokens) core.N
 			dir = sess.Bundle.ArtifactDir
 		}
 		if dir == "" {
-			dir = "~/.mediabrief/artifacts/" + sess.ID
+			dir = a.tr("尚未生成归档目录", "Artifact directory pending")
 		}
 
 		hasBundle := sess.Bundle != nil

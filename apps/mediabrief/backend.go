@@ -12,9 +12,10 @@ import (
 	"time"
 
 	"github.com/EvilIrving/mediabrief/internal/contracts"
+	"github.com/EvilIrving/mediabrief/internal/llm"
+	"github.com/EvilIrving/mediabrief/internal/search"
 )
 
-// ToolStatusInfo describes an external media tool managed or detected by MediaBrief.
 type ToolStatusInfo struct {
 	Name      string
 	Installed bool
@@ -24,7 +25,6 @@ type ToolStatusInfo struct {
 	CanUpdate bool
 }
 
-// UIEventKind classifies streaming updates pushed from Backend to the UI thread.
 type UIEventKind string
 
 const (
@@ -39,7 +39,6 @@ const (
 	EventDone           UIEventKind = "done"
 )
 
-// UIEvent is one decoupled progress or content notification emitted by Backend.
 type UIEvent struct {
 	Kind      UIEventKind
 	SessionID string
@@ -56,8 +55,6 @@ type UIEvent struct {
 	Err       string
 }
 
-// Backend decouples the NSGo desktop UI from internal storage, media tooling,
-// ASR engines, and the Agent execution loop.
 type Backend interface {
 	LoadSettings() (contracts.Settings, error)
 	SaveSettings(s contracts.Settings) error
@@ -69,6 +66,9 @@ type Backend interface {
 	UpdateYTDLP(ctx context.Context) (string, error)
 	DefaultCookiePath() string
 	TestLLMConnection(ctx context.Context, s contracts.Settings) (string, error)
+	ListLLMModels(ctx context.Context, s contracts.Settings) ([]contracts.LLMModelInfo, error)
+	ResolveLLMModel(providerID, modelID string) (contracts.LLMModelInfo, bool)
+	TestSearchConnection(ctx context.Context, s contracts.Settings) (string, error)
 	DownloadASRModel(ctx context.Context, modelID, mirror string) (string, error)
 	SendUserMessage(ctx context.Context, session *contracts.Session, text string, localFile string, emit func(UIEvent))
 	ResolveAction(ctx context.Context, session *contracts.Session, actionID, chosenID, userInput string, emit func(UIEvent))
@@ -76,8 +76,6 @@ type Backend interface {
 	OpenFolder(path string) error
 }
 
-// newRealBackend is registered by wiring.go in init() when full backend packages
-// are linked in. Tests and standalone UI runs fall back to NewDemoBackend().
 var newRealBackend func() Backend
 
 func createBackend() Backend {
@@ -89,8 +87,6 @@ func createBackend() Backend {
 	return NewDemoBackend()
 }
 
-// DemoBackend is a deterministic, race-free, offline Backend used for headless
-// nsgotest verification and standalone UI previews.
 type DemoBackend struct {
 	mu             sync.Mutex
 	settings       contracts.Settings
@@ -103,13 +99,15 @@ type DemoBackend struct {
 	platformGOOS      string
 	actionCounter     int
 	messageCounter    int
-	downloadedModels  map[string]bool
-	testLLMConnFn     func(ctx context.Context, s contracts.Settings) (string, error)
-	downloadModelErr  error
-	customASREngines  []contracts.ASREngineInfo
+	downloadedModels map[string]bool
+	lastDiscovered   map[string]contracts.LLMModelInfo
+	testLLMConnFn    func(ctx context.Context, s contracts.Settings) (string, error)
+	listLLMModelsFn  func(ctx context.Context, s contracts.Settings) ([]contracts.LLMModelInfo, error)
+	testSearchConnFn func(ctx context.Context, s contracts.Settings) (string, error)
+	downloadModelErr error
+	customASREngines []contracts.ASREngineInfo
 }
 
-// NewDemoBackend creates an offline DemoBackend with sensible defaults.
 func NewDemoBackend() *DemoBackend {
 	return &DemoBackend{
 		settings:         contracts.DefaultSettings(),
@@ -118,19 +116,22 @@ func NewDemoBackend() *DemoBackend {
 		stepDelay:        10 * time.Millisecond,
 		platformGOOS:     runtime.GOOS,
 		downloadedModels: map[string]bool{},
+		lastDiscovered:   map[string]contracts.LLMModelInfo{},
 	}
 }
 
 func (d *DemoBackend) LoadSettings() (contracts.Settings, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.settings, nil
+	return d.settings.Clone(), nil
 }
 
 func (d *DemoBackend) SaveSettings(s contracts.Settings) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.settings = s
+	cp := s.Clone()
+	cp.SyncActiveProfiles()
+	d.settings = cp
 	return nil
 }
 
@@ -178,13 +179,14 @@ func (d *DemoBackend) ListASREngines(_ context.Context) []contracts.ASREngineInf
 		return custom
 	}
 
+	nativeModels := []string{"sensevoice-small-q8_0", "qwen3-asr-0.6b-q4_k", "x-asr-zh-en-q8_0", "large-v3-turbo-q5_0", "small-q5_1"}
 	cloudModels := []string{"whisper-1", "gpt-4o-mini-transcribe", "whisper-large-v3-turbo"}
 
 	if goos == "windows" {
 		return []contracts.ASREngineInfo{
 			{
 				ID:           "windows-whisper-vulkan",
-				Name:         "whisper.cpp Vulkan GPU",
+				Name:         "CrispASR / Whisper.cpp (Vulkan GPU)",
 				Platform:     "windows",
 				Accelerator:  "Vulkan GPU",
 				QualityTier:  "Best (Windows GPU)",
@@ -192,20 +194,20 @@ func (d *DemoBackend) ListASREngines(_ context.Context) []contracts.ASREngineInf
 				Installed:    true,
 				Recommended:  true,
 				Detail:       "AMD / Intel / NVIDIA 通用 GPU 加速，本地离线高精度转录",
-				DefaultModel: "large-v3-turbo-q5_0",
-				Models:       []string{"large-v3-turbo-q5_0", "medium-q5_0", "small-q5_0"},
+				DefaultModel: "sensevoice-small-q8_0",
+				Models:       nativeModels,
 			},
 			{
 				ID:           "windows-whisper-cuda",
-				Name:         "whisper.cpp CUDA",
+				Name:         "CrispASR / Whisper.cpp (CUDA)",
 				Platform:     "windows",
 				Accelerator:  "NVIDIA CUDA",
 				QualityTier:  "Best (NVIDIA)",
 				Available:    true,
 				Installed:    false,
 				Detail:       "NVIDIA 独显原生加速，适合长视频批处理",
-				DefaultModel: "large-v3-turbo-q5_0",
-				Models:       []string{"large-v3-turbo-q5_0", "medium-q5_0", "small-q5_0"},
+				DefaultModel: "sensevoice-small-q8_0",
+				Models:       nativeModels,
 			},
 			{
 				ID:           "windows-onnx-directml",
@@ -250,15 +252,15 @@ func (d *DemoBackend) ListASREngines(_ context.Context) []contracts.ASREngineInf
 		},
 		{
 			ID:           "macos-whisper-coreml",
-			Name:         "whisper.cpp CoreML + Metal",
+			Name:         "CrispASR / Whisper.cpp (Metal)",
 			Platform:     "darwin",
 			Accelerator:  "CoreML+Metal",
 			QualityTier:  "Zero-Python Native",
 			Available:    true,
 			Installed:    true,
-			Detail:       "零 Python 依赖的原生二进制，支持 Neural Engine 与 Metal",
-			DefaultModel: "large-v3-turbo-q5_0",
-			Models:       []string{"large-v3-turbo-q5_0", "medium-q5_0", "small-q5_0"},
+			Detail:       "零 Python 依赖的原生二进制，支持 SenseVoice / Qwen3-ASR / X-ASR / Whisper",
+			DefaultModel: "sensevoice-small-q8_0",
+			Models:       nativeModels,
 		},
 		{
 			ID:           "cloud-openai",
@@ -284,7 +286,7 @@ func (d *DemoBackend) ListToolsStatus(_ context.Context) []ToolStatusInfo {
 			Name:      "yt-dlp",
 			Installed: true,
 			Version:   ver,
-			Path:      "~/.mediabrief/bin/yt-dlp",
+			Path:      "~/Library/Application Support/MediaBrief/tools/yt-dlp/yt-dlp",
 			Detail:    "音视频元数据探测、字幕提取与音频下载",
 			CanUpdate: true,
 		},
@@ -292,15 +294,22 @@ func (d *DemoBackend) ListToolsStatus(_ context.Context) []ToolStatusInfo {
 			Name:      "ffmpeg",
 			Installed: true,
 			Version:   "7.1.1",
-			Path:      "~/.mediabrief/bin/ffmpeg",
+			Path:      "~/Library/Application Support/MediaBrief/tools/ffmpeg/ffmpeg",
 			Detail:    "音频重采样 16kHz 单声道与分片处理",
 		},
 		{
 			Name:      "deno",
 			Installed: true,
 			Version:   "2.2.4",
-			Path:      "~/.mediabrief/bin/deno",
+			Path:      "~/Library/Application Support/MediaBrief/tools/deno/deno",
 			Detail:    "YouTube JS 签名挑战运行时",
+		},
+		{
+			Name:      "crispasr",
+			Installed: true,
+			Version:   "0.8.61",
+			Path:      "~/Library/Application Support/MediaBrief/tools/crispasr/crispasr",
+			Detail:    "多模型本地语音转录引擎（SenseVoice / Qwen3-ASR / X-ASR / Whisper）",
 		},
 	}
 }
@@ -353,6 +362,131 @@ func (d *DemoBackend) TestLLMConnection(ctx context.Context, s contracts.Setting
 	return fmt.Sprintf("连接正常 · %s", model), nil
 }
 
+func hasNonZeroModelSpecs(m contracts.LLMModelInfo) bool {
+	return m.ContextWindow > 0 || m.MaxOutputTokens > 0 || m.Reasoning || len(m.ReasoningEfforts) > 0
+}
+
+func (d *DemoBackend) ResolveLLMModel(providerID, modelID string) (contracts.LLMModelInfo, bool) {
+	pid := strings.ToLower(strings.TrimSpace(providerID))
+	mid := strings.ToLower(strings.TrimSpace(modelID))
+	if mid == "" {
+		return contracts.LLMModelInfo{}, false
+	}
+	d.mu.Lock()
+	if len(d.lastDiscovered) > 0 {
+		if pid != "" {
+			if info, ok := d.lastDiscovered[pid+"|"+mid]; ok {
+				d.mu.Unlock()
+				return info, true
+			}
+		}
+		if info, ok := d.lastDiscovered[mid]; ok {
+			d.mu.Unlock()
+			return info, true
+		}
+	}
+	d.mu.Unlock()
+	return llm.DefaultCatalog().ResolveModel(providerID, modelID)
+}
+
+func (d *DemoBackend) ListLLMModels(ctx context.Context, s contracts.Settings) ([]contracts.LLMModelInfo, error) {
+	d.mu.Lock()
+	fn := d.listLLMModelsFn
+	d.mu.Unlock()
+	if fn != nil {
+		models, err := fn(ctx, s)
+		if err == nil && len(models) > 0 {
+			provID := strings.ToLower(strings.TrimSpace(s.LLMProvider))
+			d.mu.Lock()
+			if d.lastDiscovered == nil {
+				d.lastDiscovered = make(map[string]contracts.LLMModelInfo)
+			}
+			for _, m := range models {
+				if !hasNonZeroModelSpecs(m) {
+					continue
+				}
+				mid := strings.ToLower(strings.TrimSpace(m.ID))
+				if mid == "" {
+					continue
+				}
+				d.lastDiscovered[mid] = m
+				mp := strings.ToLower(strings.TrimSpace(m.Provider))
+				if mp != "" {
+					d.lastDiscovered[mp+"|"+mid] = m
+				}
+				if provID != "" {
+					d.lastDiscovered[provID+"|"+mid] = m
+				}
+			}
+			d.mu.Unlock()
+		}
+		return models, err
+	}
+	if err := d.waitStep(ctx); err != nil {
+		return nil, err
+	}
+	provID := strings.ToLower(strings.TrimSpace(s.LLMProvider))
+	if provID == "" {
+		provID = llm.DetectProviderID(s.LLMProtocol, s.LLMBaseURL)
+	}
+	if spec, ok := llm.ProviderByID(provID); ok {
+		if models := llm.DefaultCatalog().ProviderModels(spec.ID); len(models) > 0 {
+			return models, nil
+		}
+		raw := make([]contracts.LLMModelInfo, 0, len(spec.Models))
+		for _, m := range spec.Models {
+			if info, found := llm.DefaultCatalog().ResolveModel(spec.ID, m); found {
+				raw = append(raw, info)
+			} else {
+				raw = append(raw, contracts.LLMModelInfo{
+					ID:       m,
+					Provider: spec.ID,
+				})
+			}
+		}
+		return raw, nil
+	}
+	if strings.TrimSpace(s.LLMBaseURL) == "" {
+		return nil, fmt.Errorf("请先填写 Base URL")
+	}
+	if strings.TrimSpace(s.LLMAPIKey) == "" {
+		return nil, fmt.Errorf("请先填写 API Key")
+	}
+	defModel := llm.DefaultModelForProtocol(s.LLMProtocol)
+	if info, found := llm.DefaultCatalog().ResolveModel("", defModel); found {
+		info.Provider = "custom"
+		return []contracts.LLMModelInfo{info}, nil
+	}
+	return []contracts.LLMModelInfo{{
+		ID:       defModel,
+		Provider: "custom",
+	}}, nil
+}
+
+func (d *DemoBackend) TestSearchConnection(ctx context.Context, s contracts.Settings) (string, error) {
+	d.mu.Lock()
+	fn := d.testSearchConnFn
+	d.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, s)
+	}
+	if err := d.waitStep(ctx); err != nil {
+		return "", err
+	}
+	search.NormalizeSettings(&s)
+	spec, _ := search.ProviderByID(s.SearchProvider)
+	if spec.RequiresAPIKey && strings.TrimSpace(s.SearchAPIKey) == "" {
+		return "", fmt.Errorf("请先填写 %s API Key", spec.NameEN)
+	}
+	if strings.TrimSpace(s.SearchBaseURL) == "" {
+		return "", fmt.Errorf("请先填写 Base URL")
+	}
+	if spec.ID == "anysearch" && strings.TrimSpace(s.SearchAPIKey) == "" {
+		return "AnySearch 连接正常 · 免密钥模式", nil
+	}
+	return fmt.Sprintf("%s 连接正常", spec.NameEN), nil
+}
+
 func (d *DemoBackend) DownloadASRModel(ctx context.Context, modelID, mirror string) (string, error) {
 	if err := d.waitStep(ctx); err != nil {
 		return "", err
@@ -364,7 +498,7 @@ func (d *DemoBackend) DownloadASRModel(ctx context.Context, modelID, mirror stri
 		return "", err
 	}
 	if modelID == "" {
-		modelID = "large-v3-turbo-q5_0"
+		modelID = "sensevoice-small-q8_0"
 	}
 	d.downloadedModels[modelID] = true
 	d.mu.Unlock()
@@ -647,6 +781,12 @@ func (d *DemoBackend) finishPipeline(ctx context.Context, session *contracts.Ses
 	if mode == "" {
 		mode = "standard"
 	}
+	d.mu.Lock()
+	modelName := strings.TrimSpace(d.settings.LLMModel)
+	d.mu.Unlock()
+	if modelName == "" {
+		modelName = "gpt-6.1-sol"
+	}
 	result := &contracts.SummaryResult{
 		SessionID:       session.ID,
 		ArtifactDir:     artifactDir,
@@ -654,7 +794,7 @@ func (d *DemoBackend) finishPipeline(ctx context.Context, session *contracts.Ses
 		Mode:            mode,
 		SummaryMarkdown: fullSummary.String(),
 		CleanTranscript: bundle.RawText,
-		Model:           "gpt-4.1-mini",
+		Model:           modelName,
 		GeneratedAt:     time.Now(),
 	}
 	emit(UIEvent{

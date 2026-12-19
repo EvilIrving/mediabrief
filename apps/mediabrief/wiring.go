@@ -1,16 +1,11 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -25,6 +20,7 @@ import (
 	"github.com/EvilIrving/mediabrief/internal/media"
 	"github.com/EvilIrving/mediabrief/internal/pipeline"
 	"github.com/EvilIrving/mediabrief/internal/runtimekit"
+	"github.com/EvilIrving/mediabrief/internal/search"
 	"github.com/EvilIrving/mediabrief/internal/store"
 )
 
@@ -38,8 +34,6 @@ func init() {
 	}
 }
 
-// RealBackend wires the NSGo desktop UI to internal/runtimekit, internal/store,
-// internal/media, internal/asr, internal/agentloop, and internal/pipeline.
 type RealBackend struct {
 	dirs    runtimekit.AppDirs
 	store   *store.Store
@@ -47,14 +41,13 @@ type RealBackend struct {
 	toolkit *media.Toolkit
 	media   *media.Client
 	models  *asr.ModelManager
+	catalog *llm.Catalog
 
 	mu       sync.Mutex
 	settings contracts.Settings
-	agents   map[string]*agentloop.Agent // keyed by session ID for HITL resume
+	agents   map[string]*agentloop.Agent
 }
 
-// NewRealBackend constructs a production Backend rooted at OS-native AppDirs.
-// Passing zero AppDirs resolves platform-standard paths via runtimekit.ResolveDirs.
 func NewRealBackend(dirs runtimekit.AppDirs) (*RealBackend, error) {
 	if dirs.DataDir == "" {
 		resolved, err := runtimekit.ResolveDirs(runtimekit.DefaultAppName)
@@ -85,6 +78,13 @@ func NewRealBackend(dirs runtimekit.AppDirs) (*RealBackend, error) {
 		cfg = contracts.DefaultSettings()
 		_ = diag.Warn("store", "settings_load_fallback", "", map[string]any{"error": err.Error()})
 	}
+	search.NormalizeSettings(&cfg)
+	tk.SetProxyURL(cfg.ProxyURL)
+	mm.SetProxyURL(cfg.ProxyURL)
+	cat := llm.NewCatalog(llm.CatalogOptions{
+		CacheDir: dirs.ModelsDir,
+		ProxyURL: cfg.ProxyURL,
+	})
 
 	b := &RealBackend{
 		dirs:     dirs,
@@ -93,6 +93,7 @@ func NewRealBackend(dirs runtimekit.AppDirs) (*RealBackend, error) {
 		toolkit:  tk,
 		media:    mc,
 		models:   mm,
+		catalog:  cat,
 		settings: cfg,
 		agents:   make(map[string]*agentloop.Agent),
 	}
@@ -107,27 +108,43 @@ func NewRealBackend(dirs runtimekit.AppDirs) (*RealBackend, error) {
 func (b *RealBackend) LoadSettings() (contracts.Settings, error) {
 	cfg, err := b.store.LoadSettings()
 	if err != nil {
-		return contracts.DefaultSettings(), err
+		def := contracts.DefaultSettings()
+		search.NormalizeSettings(&def)
+		def.SyncActiveProfiles()
+		return def, err
 	}
+	search.NormalizeSettings(&cfg)
+	cfg.SyncActiveProfiles()
 	b.mu.Lock()
-	b.settings = cfg
+	b.settings = cfg.Clone()
 	b.mu.Unlock()
-	return cfg, nil
+	return cfg.Clone(), nil
 }
 
 func (b *RealBackend) SaveSettings(s contracts.Settings) error {
+	search.NormalizeSettings(&s)
+	s.SyncActiveProfiles()
 	if err := b.store.SaveSettings(s); err != nil {
 		return err
 	}
 	b.mu.Lock()
-	b.settings = s
+	b.settings = s.Clone()
 	b.mu.Unlock()
+	b.toolkit.SetProxyURL(s.ProxyURL)
+	b.models.SetProxyURL(s.ProxyURL)
+	if b.catalog != nil {
+		b.catalog.SetProxyURL(s.ProxyURL)
+	}
 	_ = b.diag.Info("settings", "saved", "", map[string]any{
-		"agent_backend": s.AgentBackend,
-		"asr_engine":    s.ASREngine,
-		"asr_model":     s.ASRModel,
-		"output_lang":   s.OutputLanguage,
-		"theme":         s.Theme,
+		"agent_backend":        s.AgentBackend,
+		"llm_provider":         s.LLMProvider,
+		"llm_protocol":         s.LLMProtocol,
+		"llm_reasoning_effort": s.LLMReasoningEffort,
+		"asr_engine":           s.ASREngine,
+		"asr_model":            s.ASRModel,
+		"search_provider":      s.SearchProvider,
+		"output_lang":          s.OutputLanguage,
+		"theme":                s.Theme,
 	})
 	return nil
 }
@@ -135,7 +152,7 @@ func (b *RealBackend) SaveSettings(s contracts.Settings) error {
 func (b *RealBackend) currentSettings() contracts.Settings {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.settings
+	return b.settings.Clone()
 }
 
 func (b *RealBackend) ListSessions() ([]contracts.Session, error) {
@@ -249,149 +266,79 @@ func (b *RealBackend) TestLLMConnection(ctx context.Context, s contracts.Setting
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	if proxyStr := strings.TrimSpace(s.ProxyURL); proxyStr != "" {
-		u, err := url.Parse(proxyStr)
-		if err != nil {
-			return "", fmt.Errorf("代理地址无效: %w", err)
-		}
-		transport.Proxy = http.ProxyURL(u)
-	}
-	client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
-
-	started := time.Now()
-	protocol := strings.ToLower(strings.TrimSpace(s.LLMProtocol))
-	if protocol == "anthropic" {
-		status, err := pingAnthropic(ctx, client, s.LLMBaseURL, apiKey, s.LLMModel)
-		if err != nil {
-			return "", sanitizeSecret(err.Error(), apiKey)
-		}
-		return fmt.Sprintf("HTTP %d · %dms", status, time.Since(started).Milliseconds()), nil
-	}
-
-	endpoint := openAIModelsEndpoint(s.LLMBaseURL)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return "", fmt.Errorf("无效的 Base URL: %w", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+apiKey)
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", sanitizeSecret(fmt.Sprintf("连接失败: %v", err), apiKey)
-	}
-	defer resp.Body.Close()
-
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return fmt.Sprintf("HTTP %d · %dms", resp.StatusCode, time.Since(started).Milliseconds()), nil
-	}
-	return "", sanitizeSecret(formatHTTPProbeError(resp.StatusCode, string(body)), apiKey)
-}
-
-func openAIModelsEndpoint(baseURL string) string {
-	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if base == "" {
-		return "https://api.openai.com/v1/models"
-	}
-	lower := strings.ToLower(base)
-	if strings.HasSuffix(lower, "/chat/completions") {
-		base = base[:len(base)-len("/chat/completions")]
-	}
-	if strings.HasSuffix(strings.ToLower(base), "/models") {
-		return base
-	}
-	return base + "/models"
-}
-
-func anthropicEndpoints(baseURL string) (modelsURL, messagesURL string) {
-	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	if base == "" {
-		base = "https://api.anthropic.com"
-	}
-	lower := strings.ToLower(base)
-	switch {
-	case strings.HasSuffix(lower, "/v1/messages"):
-		prefix := base[:len(base)-len("/messages")]
-		return prefix + "/models", base
-	case strings.HasSuffix(lower, "/messages"):
-		prefix := base[:len(base)-len("/messages")]
-		return prefix + "/models", base
-	case strings.HasSuffix(lower, "/v1"):
-		return base + "/models", base + "/messages"
-	default:
-		return base + "/v1/models", base + "/v1/messages"
-	}
-}
-
-func pingAnthropic(ctx context.Context, client *http.Client, baseURL, apiKey, model string) (int, error) {
-	modelsURL, messagesURL := anthropicEndpoints(baseURL)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, modelsURL, nil)
-	if err != nil {
-		return 0, fmt.Errorf("无效的 Base URL: %w", err)
-	}
-	req.Header.Set("x-api-key", apiKey)
-	req.Header.Set("anthropic-version", "2023-06-01")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return 0, fmt.Errorf("连接失败: %w", err)
-	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	resp.Body.Close()
-
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return resp.StatusCode, nil
-	}
-	if resp.StatusCode != http.StatusNotFound && resp.StatusCode != http.StatusMethodNotAllowed {
-		return resp.StatusCode, errors.New(formatHTTPProbeError(resp.StatusCode, string(body)))
-	}
-
-	// Some Anthropic-compatible relays do not expose GET /v1/models; fall back to a minimal messages ping.
-	if strings.TrimSpace(model) == "" {
-		model = "claude-sonnet-4-5"
-	}
-	payload, _ := json.Marshal(map[string]any{
-		"model":      model,
-		"max_tokens": 1,
-		"messages": []map[string]string{
-			{"role": "user", "content": "ping"},
-		},
+	llm.NormalizeSettings(&s)
+	adapter := llm.NewAdapter(llm.Config{
+		Provider:       s.LLMProvider,
+		Protocol:       s.LLMProtocol,
+		BaseURL:        s.LLMBaseURL,
+		APIKey:         apiKey,
+		Model:          s.LLMModel,
+		ProxyURL:       s.ProxyURL,
+		DisableRetries: true,
 	})
-	postReq, err := http.NewRequestWithContext(ctx, http.MethodPost, messagesURL, bytes.NewReader(payload))
+	res, err := adapter.Ping(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("无效的 Base URL: %w", err)
+		return "", sanitizeSecret(err.Error(), apiKey)
 	}
-	postReq.Header.Set("x-api-key", apiKey)
-	postReq.Header.Set("anthropic-version", "2023-06-01")
-	postReq.Header.Set("Content-Type", "application/json")
-
-	postResp, err := client.Do(postReq)
-	if err != nil {
-		return 0, fmt.Errorf("连接失败: %w", err)
-	}
-	postBody, _ := io.ReadAll(io.LimitReader(postResp.Body, 4096))
-	postResp.Body.Close()
-	if postResp.StatusCode >= 200 && postResp.StatusCode < 300 {
-		return postResp.StatusCode, nil
-	}
-	return postResp.StatusCode, errors.New(formatHTTPProbeError(postResp.StatusCode, string(postBody)))
+	return fmt.Sprintf("HTTP %d · %dms", res.StatusCode, res.Latency.Milliseconds()), nil
 }
 
-func formatHTTPProbeError(status int, body string) string {
-	switch status {
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return fmt.Sprintf("鉴权失败 (HTTP %d)，请检查 API Key", status)
-	default:
-		snippet := strings.TrimSpace(body)
-		if len(snippet) > 120 {
-			snippet = snippet[:120] + "…"
-		}
-		if snippet != "" {
-			return fmt.Sprintf("HTTP %d: %s", status, snippet)
-		}
-		return fmt.Sprintf("HTTP %d", status)
+func (b *RealBackend) ResolveLLMModel(providerID, modelID string) (contracts.LLMModelInfo, bool) {
+	if b != nil && b.catalog != nil {
+		return b.catalog.ResolveModel(providerID, modelID)
 	}
+	return llm.DefaultCatalog().ResolveModel(providerID, modelID)
+}
+
+func (b *RealBackend) ListLLMModels(ctx context.Context, s contracts.Settings) ([]contracts.LLMModelInfo, error) {
+	rawURL := strings.TrimSpace(s.LLMBaseURL)
+	apiKey := strings.TrimSpace(s.LLMAPIKey)
+	llm.NormalizeSettings(&s)
+	if s.LLMProvider == "custom" {
+		if rawURL == "" {
+			return nil, fmt.Errorf("请先填写 Base URL")
+		}
+		if apiKey == "" {
+			return nil, fmt.Errorf("请先填写 API Key")
+		}
+	}
+	if b.catalog != nil {
+		b.catalog.SetProxyURL(s.ProxyURL)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	adapter := llm.NewAdapter(llm.Config{
+		Provider:        s.LLMProvider,
+		Protocol:        s.LLMProtocol,
+		BaseURL:         s.LLMBaseURL,
+		APIKey:          apiKey,
+		Model:           s.LLMModel,
+		ReasoningEffort: s.LLMReasoningEffort,
+		ProxyURL:        s.ProxyURL,
+		Catalog:         b.catalog,
+		MaxRetries:      1,
+		RetryBaseDelay:  250 * time.Millisecond,
+	})
+	models, err := adapter.ListModels(ctx)
+	if err != nil {
+		return nil, sanitizeSecret(err.Error(), apiKey)
+	}
+	return models, nil
+}
+
+func (b *RealBackend) TestSearchConnection(ctx context.Context, s contracts.Settings) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	client := search.NewClientFromSettings(s)
+	return client.Ping(ctx)
 }
 
 func sanitizeSecret(msg, secret string) error {
@@ -402,11 +349,23 @@ func sanitizeSecret(msg, secret string) error {
 }
 
 func (b *RealBackend) DownloadASRModel(ctx context.Context, modelID, mirror string) (string, error) {
+	cfg := b.currentSettings()
+	b.toolkit.SetProxyURL(cfg.ProxyURL)
+	b.models.SetProxyURL(cfg.ProxyURL)
+
 	_ = b.diag.Info("asr", "model_download_start", "", map[string]any{"model": modelID, "mirror": mirror})
 	path, err := b.models.Ensure(ctx, modelID, mirror, nil)
 	if err != nil {
 		_ = b.diag.Error("asr", "model_download_failed", "", map[string]any{"model": modelID, "error": err.Error()})
 		return "", err
+	}
+	if spec, ok := b.models.LookupSpec(modelID); ok && strings.TrimSpace(spec.SHA256) != "" {
+		if _, vadErr := b.models.EnsureVAD(ctx, mirror, nil); vadErr != nil {
+			_ = b.diag.Warn("asr", "vad_download_failed", "", map[string]any{"error": vadErr.Error()})
+		}
+		if _, toolErr := b.toolkit.Ensure(ctx, media.ToolCrispASR, nil); toolErr != nil {
+			_ = b.diag.Warn("asr", "crispasr_download_failed", "", map[string]any{"error": toolErr.Error()})
+		}
 	}
 	_ = b.diag.Info("asr", "model_download_ok", "", map[string]any{"model": modelID, "path": path})
 	return path, nil
@@ -453,6 +412,7 @@ func (b *RealBackend) runAgentCycle(
 	emit func(UIEvent),
 ) {
 	cfg := b.currentSettings()
+	hadSummaryBefore := session.Summary != nil
 	runID := newRunID()
 	started := time.Now().UTC()
 	ledger := runtimekit.NewToolLedger()
@@ -534,6 +494,32 @@ func (b *RealBackend) runAgentCycle(
 				Bundle:    bundle,
 			})
 		},
+		OnTranscriptUpdated: func(bundle *contracts.TranscriptBundle) {
+			if bundle == nil {
+				return
+			}
+			artDir, err := b.store.EnsureArtifactDir(session.ID)
+			if err == nil {
+				bundle.ArtifactDir = artDir
+				_ = pipeline.WriteArtifacts(artDir, bundle, session.Summary)
+			}
+			if handedOff != nil {
+				handedOff = bundle
+			}
+			nextStatus := session.Status
+			if hadSummaryBefore {
+				nextStatus = contracts.StatusReady
+			}
+			emit(UIEvent{
+				Kind:      EventBundleReady,
+				SessionID: session.ID,
+				Status:    nextStatus,
+				StageNote: "文稿纠偏与术语校对已更新",
+				Title:     bundle.Meta.Title,
+				Platform:  bundle.Meta.Platform,
+				Bundle:    bundle,
+			})
+		},
 	}
 
 	var (
@@ -573,18 +559,26 @@ func (b *RealBackend) runAgentCycle(
 		return
 	}
 
-	if handedOff == nil && res != nil && res.Bundle != nil {
-		handedOff = res.Bundle
+	var summaryBundle *contracts.TranscriptBundle
+	if res != nil && res.StoppedReason == "handoff" && res.Bundle != nil {
+		summaryBundle = res.Bundle
+	} else if !hadSummaryBefore {
+		if handedOff != nil {
+			summaryBundle = handedOff
+		} else if res != nil && res.Bundle != nil {
+			summaryBundle = res.Bundle
+		}
 	}
 
-	// Stage 2: Deterministic summary-first + parallel transcript cleanup.
-	if handedOff != nil {
-		b.runSummaryStage(ctx, session, handedOff, cfg, llmClient, llmConfigured, emit)
+	if summaryBundle != nil {
+		b.runSummaryStage(ctx, session, summaryBundle, cfg, llmClient, llmConfigured, emit)
 	}
 
 	finalStatus := contracts.StatusReady
-	if handedOff == nil && res != nil && res.Status != "" {
+	if summaryBundle == nil && res != nil && res.Status != "" {
 		finalStatus = res.Status
+	} else if session.Status == contracts.StatusFailed {
+		finalStatus = contracts.StatusFailed
 	}
 	b.saveTrace(runID, session.ID, cfg, started, prefixHash, string(finalStatus), ledger, "")
 	emit(UIEvent{Kind: EventDone, SessionID: session.ID, Status: finalStatus})
@@ -605,7 +599,6 @@ func (b *RealBackend) runSummaryStage(
 	}
 
 	if !llmConfigured || llmClient == nil {
-		// Still write Brief-compatible source artifacts even without an LLM key!
 		fallbackSummary := &contracts.SummaryResult{
 			SessionID:       session.ID,
 			ArtifactDir:     bundle.ArtifactDir,
@@ -619,6 +612,8 @@ func (b *RealBackend) runSummaryStage(
 		if bundle.ArtifactDir != "" {
 			_ = pipeline.WriteArtifacts(bundle.ArtifactDir, bundle, fallbackSummary)
 		}
+		session.Summary = fallbackSummary
+		session.Status = contracts.StatusReady
 		emit(UIEvent{
 			Kind:      EventSummaryDone,
 			SessionID: session.ID,
@@ -656,6 +651,7 @@ func (b *RealBackend) runSummaryStage(
 	})
 	if err != nil {
 		_ = b.diag.Error("pipeline", "summary_failed", session.ID, map[string]any{"error": err.Error()})
+		session.Status = contracts.StatusFailed
 		emit(UIEvent{
 			Kind:      EventError,
 			SessionID: session.ID,
@@ -671,6 +667,8 @@ func (b *RealBackend) runSummaryStage(
 			_ = b.diag.Warn("pipeline", "artifact_write_failed", session.ID, map[string]any{"error": err.Error()})
 		}
 	}
+	session.Summary = sumRes
+	session.Status = contracts.StatusReady
 	emit(UIEvent{
 		Kind:      EventSummaryDone,
 		SessionID: session.ID,
@@ -684,7 +682,10 @@ func (b *RealBackend) buildLLMClient(cfg contracts.Settings) llm.Client {
 	if strings.TrimSpace(cfg.LLMAPIKey) == "" {
 		return nil
 	}
-	return llm.NewAdapterFromSettings(cfg)
+	if b.catalog != nil {
+		b.catalog.SetProxyURL(cfg.ProxyURL)
+	}
+	return llm.NewAdapterFromSettingsWithCatalog(cfg, b.catalog)
 }
 
 func (b *RealBackend) getOrCreateAgent(
@@ -705,13 +706,17 @@ func (b *RealBackend) getOrCreateAgent(
 		backend:  b,
 		settings: cfg,
 	}
+	searchClient := search.NewClientFromSettings(cfg)
 	ag := agentloop.NewAgent(llmClient, toolset, agentloop.AgentConfig{
-		MaxTurns:      10,
-		CookieBrowser: cfg.CookieBrowser,
-		CookieFile:    cfg.CookieFile,
-		ASREngine:     cfg.ASREngine,
-		OutputLang:    cfg.OutputLanguage,
-		LLMConfigured: llmConfigured,
+		MaxTurns:        10,
+		CookieBrowser:   cfg.CookieBrowser,
+		CookieFile:      cfg.CookieFile,
+		ASREngine:       cfg.ASREngine,
+		OutputLang:      cfg.OutputLanguage,
+		Model:           cfg.LLMModel,
+		ReasoningEffort: cfg.LLMReasoningEffort,
+		LLMConfigured:   llmConfigured,
+		Search:          searchClient,
 	})
 	b.agents[sessionID] = ag
 	return ag
@@ -775,7 +780,6 @@ func (b *RealBackend) saveTrace(
 	_, _ = runtimekit.SaveTrace(b.dirs.TracesDir, tr)
 }
 
-// realMediaToolset adapts internal/media and internal/asr to agentloop.MediaToolset.
 type realMediaToolset struct {
 	backend  *RealBackend
 	settings contracts.Settings
@@ -865,18 +869,71 @@ func (t *realMediaToolset) TranscribeLocal(ctx context.Context, inputPath, langH
 	}
 
 	cfg := t.backend.currentSettings()
+	t.backend.toolkit.SetProxyURL(cfg.ProxyURL)
+	t.backend.models.SetProxyURL(cfg.ProxyURL)
 	if engineID == "" {
 		engineID = cfg.ASREngine
 	}
+
+	if shouldAutoEnsureCrispASR(cfg, engineID, t.backend.dirs.ToolsDir, t.backend.dirs.ModelsDir) {
+		if _, err := t.backend.toolkit.Ensure(ctx, media.ToolCrispASR, nil); err != nil {
+			_ = t.backend.diag.Warn("asr", "auto_install_crispasr_failed", "", map[string]any{"error": err.Error()})
+		}
+	}
+
 	reg := asr.NewRegistryFromSettings(cfg, t.backend.dirs.ToolsDir, t.backend.dirs.ModelsDir)
-	tr, _, err := reg.Resolve(ctx, engineID)
+	tr, info, err := reg.Resolve(ctx, engineID)
 	if err != nil {
 		return nil, err
 	}
+
+	modelID := strings.TrimSpace(cfg.ASRModel)
+	if modelID == "" {
+		modelID = asr.DefaultPrimaryModel
+	}
+	if isNativeModelManagedEngine(info.ID) {
+		spec, known := t.backend.models.LookupSpec(modelID)
+		if !known {
+			if info.DefaultModel != "" {
+				modelID = info.DefaultModel
+			} else {
+				modelID = asr.DefaultPrimaryModel
+			}
+			spec, _ = t.backend.models.LookupSpec(modelID)
+		}
+		if _, err := t.backend.models.Ensure(ctx, modelID, cfg.ModelMirror, nil); err != nil {
+			if ctx.Err() == nil && spec.ModelScopeURL == "" && modelID != asr.ModelLargeV3TurboQ5 {
+				if _, fbErr := t.backend.models.Ensure(ctx, asr.ModelLargeV3TurboQ5, cfg.ModelMirror, nil); fbErr == nil {
+					_ = t.backend.diag.Warn("asr", "model_mirror_fallback_to_turbo", "", map[string]any{
+						"requested_model": modelID,
+						"fallback_model":  asr.ModelLargeV3TurboQ5,
+						"error":           err.Error(),
+					})
+					modelID = asr.ModelLargeV3TurboQ5
+				} else {
+					return nil, err
+				}
+			} else {
+				return nil, err
+			}
+		}
+		_, _ = t.backend.models.EnsureVAD(ctx, cfg.ModelMirror, nil)
+	}
+
 	res, err := tr.Transcribe(ctx, wavPath, asr.TranscribeOptions{
-		Model:    cfg.ASRModel,
+		Model:    modelID,
 		Language: langHint,
+		Mirror:   cfg.ModelMirror,
 	}, nil)
+	if err != nil && runtime.GOOS == "windows" && info.ID == asr.EngineWindowsWhisperVulkan && strings.Contains(strings.ToLower(err.Error()), "vulkan") {
+		if _, cpuErr := t.backend.toolkit.Ensure(ctx, media.ToolCrispASRCPU, nil); cpuErr == nil {
+			res, err = tr.Transcribe(ctx, wavPath, asr.TranscribeOptions{
+				Model:    modelID,
+				Language: langHint,
+				Mirror:   cfg.ModelMirror,
+			}, nil)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -884,16 +941,43 @@ func (t *realMediaToolset) TranscribeLocal(ctx context.Context, inputPath, langH
 	if raw == "" {
 		raw = asr.BuildRawText(res.Segments)
 	}
+	meta := contracts.MediaMeta{
+		ID:           fmt.Sprintf("local-%d", time.Now().UnixNano()),
+		LocalPath:    inputPath,
+		Platform:     "local",
+		Title:        strings.TrimSuffix(filepath.Base(inputPath), filepath.Ext(inputPath)),
+		Language:     res.Language,
+		SourceMethod: "asr:" + res.EngineID,
+		CreatedAt:    time.Now().UTC(),
+	}
+	if len(res.Segments) > 0 {
+		meta.DurationSec = res.Segments[len(res.Segments)-1].End
+	}
+	if sidecar, ok := media.LoadAudioSidecarMeta(inputPath); ok {
+		if sidecar.ID != "" {
+			meta.ID = sidecar.ID
+		}
+		if sidecar.URL != "" {
+			meta.URL = sidecar.URL
+		}
+		if sidecar.Platform != "" {
+			meta.Platform = sidecar.Platform
+		}
+		if sidecar.Title != "" {
+			meta.Title = sidecar.Title
+		}
+		if sidecar.Channel != "" {
+			meta.Channel = sidecar.Channel
+		}
+		if sidecar.DurationSec > 0 {
+			meta.DurationSec = sidecar.DurationSec
+		}
+		if meta.Language == "" && sidecar.Language != "" {
+			meta.Language = sidecar.Language
+		}
+	}
 	return &contracts.TranscriptBundle{
-		Meta: contracts.MediaMeta{
-			ID:           fmt.Sprintf("local-%d", time.Now().UnixNano()),
-			LocalPath:    inputPath,
-			Platform:     "local",
-			Title:        strings.TrimSuffix(filepath.Base(inputPath), filepath.Ext(inputPath)),
-			Language:     res.Language,
-			SourceMethod: "asr:" + res.EngineID,
-			CreatedAt:    time.Now().UTC(),
-		},
+		Meta:      meta,
 		RawText:   raw,
 		Segments:  res.Segments,
 		AudioPath: inputPath,
@@ -916,7 +1000,9 @@ func (t *realMediaToolset) ListCookieBrowsers() []string {
 	opts := media.DetectCookieBrowsers()
 	names := make([]string, 0, len(opts))
 	for _, o := range opts {
-		names = append(names, o.ID)
+		if o.Detected {
+			names = append(names, o.ID)
+		}
 	}
 	return names
 }
@@ -929,7 +1015,13 @@ func recordLedgerEvent(ledger *runtimekit.ToolLedger, ev contracts.ToolEvent) {
 	if ev.ID == "" {
 		return
 	}
-	tainted := ev.Name == "probe_url" || ev.Name == "fetch_subtitles" || ev.Name == "run_ytdlp_custom"
+	tainted := ev.Name == "probe_url" ||
+		ev.Name == "fetch_subtitles" ||
+		ev.Name == "run_ytdlp_custom" ||
+		ev.Name == "run_custom_ytdlp" ||
+		ev.Name == "web_search" ||
+		ev.Name == "web_batch_search" ||
+		ev.Name == "web_extract"
 	if _, ok := ledger.Get(ev.ID); !ok {
 		_ = ledger.RecordPending(ev.ID, ev.Name, runtimekit.ClassifyToolAccess(ev.Name), tainted, ev.ArgsJSON)
 		_ = ledger.MarkRunning(ev.ID)
@@ -940,6 +1032,36 @@ func recordLedgerEvent(ledger *runtimekit.ToolLedger, ev contracts.ToolEvent) {
 	case contracts.ToolFailed:
 		_ = ledger.MarkFailed(ev.ID, ev.Error)
 	}
+}
+
+func isNativeModelManagedEngine(engineID string) bool {
+	switch engineID {
+	case asr.EngineMacOSWhisperCoreML, asr.EngineWindowsWhisperVulkan, asr.EngineWindowsWhisperCUDA:
+		return true
+	default:
+		return false
+	}
+}
+
+func shouldAutoEnsureCrispASR(cfg contracts.Settings, engineID, toolsDir, modelsDir string) bool {
+	req := strings.TrimSpace(engineID)
+	if isNativeModelManagedEngine(req) {
+		return true
+	}
+	if req != "" && !strings.EqualFold(req, "auto") {
+		return false
+	}
+	reg := asr.NewRegistryFromSettings(cfg, toolsDir, modelsDir)
+	tr, info, err := reg.Resolve(context.Background(), "auto")
+	if err != nil || info.ID == asr.EngineCloudOpenAI {
+		return true
+	}
+	if info.ID == asr.EngineMacOSMLX {
+		if mlx, ok := tr.(*asr.MacOSMLXBackend); ok && !mlx.HasDirectRunner() {
+			return true
+		}
+	}
+	return false
 }
 
 func newRunID() string {

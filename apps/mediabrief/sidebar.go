@@ -545,6 +545,6 @@ func sessionStatusLabel(a *AppState, st contracts.SessionStatus) string {
 	case contracts.StatusFailed:
 		return a.tr("失败", "Failed")
 	default:
-		return a.tr("空闲", "Idle")
+		return a.tr("已停止", "Stopped")
 	}
 }

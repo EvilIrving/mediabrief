@@ -10,10 +10,10 @@ import (
 	"github.com/nsgo-dev/nsgo/ui"
 
 	"github.com/EvilIrving/mediabrief/internal/contracts"
+	"github.com/EvilIrving/mediabrief/internal/llm"
+	"github.com/EvilIrving/mediabrief/internal/search"
 )
 
-// settingsDialog renders the native macOS System Settings modal sheet with
-// instant-save, sidebar navigation, search filtering, and progressive disclosure.
 func (a *AppState) settingsDialog(cx *core.Scope) core.Node {
 	colors := themeOf(cx)
 
@@ -110,13 +110,12 @@ func (a *AppState) settingsCategories(cx *core.Scope, colors ThemeTokens) []ui.S
 	return []ui.SettingsCategory{
 		a.settingsModelCategory(cx, colors),
 		a.settingsASRCategory(cx, colors),
+		a.settingsSearchCategory(cx, colors),
 		a.settingsToolsCategory(cx, colors),
 		a.settingsGeneralCategory(cx, colors),
 	}
 }
 
-// settingsTextInput creates a right-aligned native NSGo text input that commits
-// immediately on blur or Enter without remounting during typing.
 func (a *AppState) settingsTextInput(testID, label, placeholder string, sig *core.Signal[string], masked, mono bool, width core.Points) core.Node {
 	style := core.Style{
 		Width:    core.Pt(width),
@@ -148,27 +147,82 @@ func (a *AppState) settingsTextInput(testID, label, placeholder string, sig *cor
 	}
 }
 
-// Category 1: Models (模型服务)
-func (a *AppState) settingsModelCategory(cx *core.Scope, colors ThemeTokens) ui.SettingsCategory {
-	presetTabs := ui.Tabs[string]{
-		TestID:  "provider-preset-tabs",
-		Variant: ui.TabsSegmented,
-		Size:    ui.SizeSmall,
-		Label:   a.tr("服务预设", "Provider"),
-		Value: func() string {
-			a.track()
-			return a.activeProviderPreset()
-		},
-		OnChange: func(v string) {
-			a.applyProviderPreset(v)
-		},
-		Options: []ui.Option[string]{
-			{Value: "openai", Label: "OpenAI", TestID: "provider-preset-openai"},
-			{Value: "deepseek", Label: "DeepSeek", TestID: "provider-preset-deepseek"},
-			{Value: "anthropic", Label: "Anthropic", TestID: "provider-preset-anthropic"},
-			{Value: "custom", Label: a.tr("自定义", "Custom"), TestID: "provider-preset-custom"},
-		},
+func formatTokenCount(n int) string {
+	switch {
+	case n <= 0:
+		return ""
+	case n >= 1048576 && n%1048576 == 0:
+		return fmt.Sprintf("%dM", n/1048576)
+	case n >= 1000000:
+		if n%1000000 == 0 {
+			return fmt.Sprintf("%dM", n/1000000)
+		}
+		return strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.2f", float64(n)/1000000.0), "0"), ".") + "M"
+	case n >= 1000 && n%1000 == 0:
+		return fmt.Sprintf("%dK", n/1000)
+	case n >= 1024 && n%1024 == 0:
+		return fmt.Sprintf("%dK", n/1024)
+	case n >= 1000:
+		return fmt.Sprintf("%dK", n/1000)
+	default:
+		return fmt.Sprintf("%d", n)
 	}
+}
+
+func (a *AppState) settingsModelCategory(cx *core.Scope, colors ThemeTokens) ui.SettingsCategory {
+	providerSelectors := region(cx, func() string {
+		a.track()
+		return fmt.Sprintf("%s|%s", a.activeProviderPreset(), a.settings.UILanguage)
+	}, func(cx *core.Scope) core.Node {
+		activePreset := a.activeProviderPreset()
+
+		var cnChips []core.Node
+		for _, p := range llm.ProvidersByRegion("cn") {
+			pID := p.ID
+			label := a.tr(p.NameZH, p.NameEN)
+			cnChips = append(cnChips, a.settingsChoiceChip(colors, "provider-preset-"+pID, label, activePreset == pID, func() {
+				a.applyProviderPreset(pID)
+			}))
+		}
+
+		var globalChips []core.Node
+		for _, p := range llm.ProvidersByRegion("global") {
+			pID := p.ID
+			label := a.tr(p.NameZH, p.NameEN)
+			globalChips = append(globalChips, a.settingsChoiceChip(colors, "provider-preset-"+pID, label, activePreset == pID, func() {
+				a.applyProviderPreset(pID)
+			}))
+		}
+		globalChips = append(globalChips, a.settingsChoiceChip(colors, "provider-preset-custom", a.tr("自定义", "Custom"), activePreset == "custom", func() {
+			a.applyProviderPreset("custom")
+		}))
+
+		return core.View{
+			Style: core.Style{Gap: 12, Width: core.Pct(100)},
+			Children: []core.Node{
+				core.View{
+					Style: core.Style{Gap: 6, Width: core.Pct(100)},
+					Children: []core.Node{
+						bodyText(a.tr("国内流行厂家", "Domestic Providers"), 12, ui.Medium, colors.TextMuted),
+						core.View{
+							Style:    core.Style{Direction: core.Row, Wrap: core.Wrap, Gap: 8},
+							Children: cnChips,
+						},
+					},
+				},
+				core.View{
+					Style: core.Style{Gap: 6, Width: core.Pct(100)},
+					Children: []core.Node{
+						bodyText(a.tr("国外流行厂家", "Global Providers"), 12, ui.Medium, colors.TextMuted),
+						core.View{
+							Style:    core.Style{Direction: core.Row, Wrap: core.Wrap, Gap: 8},
+							Children: globalChips,
+						},
+					},
+				},
+			},
+		}
+	})
 
 	protocolRow := core.Show{
 		When: func() bool {
@@ -194,6 +248,7 @@ func (a *AppState) settingsModelCategory(cx *core.Scope, colors ThemeTokens) ui.
 				Options: []ui.Option[string]{
 					{Value: "openai", Label: a.tr("OpenAI 兼容", "OpenAI Compatible"), TestID: "protocol-openai"},
 					{Value: "anthropic", Label: "Anthropic", TestID: "protocol-anthropic"},
+					{Value: "gemini", Label: "Google Gemini", TestID: "protocol-gemini"},
 				},
 			}
 			return core.View{
@@ -223,6 +278,135 @@ func (a *AppState) settingsModelCategory(cx *core.Scope, colors ThemeTokens) ui.
 	providerContent := core.View{
 		Style: core.Style{Width: core.Pct(100)},
 		Children: []core.Node{
+			providerSelectors,
+			protocolRow,
+		},
+	}
+
+	modelChipsRow := region(cx, func() string {
+		a.track()
+		cacheKey := a.draftModelsCacheKey()
+		curModel := a.currentDraftModel()
+		return fmt.Sprintf("%s|%s|%d|%s", cacheKey, curModel, len(a.discoveredModels[cacheKey]), a.settings.UILanguage)
+	}, func(cx *core.Scope) core.Node {
+		models, fromOnline := a.availableDraftModels()
+		if len(models) == 0 {
+			return nil
+		}
+		curModel := a.currentDraftModel()
+		sectionLabel := a.tr("最新代际模型", "Latest Generation Models")
+		if fromOnline {
+			sectionLabel = a.tr("最新代际模型（在线获取）", "Latest Generation Models (Online)")
+		}
+		var chips []core.Node
+		for _, m := range models {
+			modelID := m
+			chips = append(chips, a.settingsModelChip(colors, "llm-model-"+modelID, modelID, strings.EqualFold(curModel, modelID), func() {
+				a.selectDraftLLMModel(modelID)
+			}))
+		}
+		return core.View{
+			TestID: "settings-llm-models-section",
+			Style: core.Style{
+				Gap:     6,
+				Width:   core.Pct(100),
+				Padding: core.Edges{Top: 12},
+			},
+			Children: []core.Node{
+				bodyText(sectionLabel, 12, ui.Medium, colors.TextMuted),
+				core.View{
+					Style:    core.Style{Direction: core.Row, Wrap: core.Wrap, Gap: 8},
+					Children: chips,
+				},
+			},
+		}
+	})
+
+	modelMetaAndEffortRow := region(cx, func() string {
+		a.track()
+		cacheKey := a.draftModelsCacheKey()
+		return a.activeProviderPreset() + "|" +
+			a.currentDraftModel() + "|" +
+			a.draftSettings.LLMReasoningEffort + "|" +
+			fmt.Sprintf("%d", len(a.discoveredModels[cacheKey])) + "|" +
+			a.settings.UILanguage
+	}, func(cx *core.Scope) core.Node {
+		info, ok := a.currentDraftModelInfo()
+		if !ok {
+			return nil
+		}
+		var parts []string
+		if info.ContextWindow > 0 {
+			parts = append(parts, a.tr("上下文 ", "")+formatTokenCount(info.ContextWindow)+a.tr("", " context"))
+		}
+		if info.MaxOutputTokens > 0 {
+			parts = append(parts, a.tr("最大输出 ", "")+formatTokenCount(info.MaxOutputTokens)+a.tr("", " max output"))
+		}
+		if info.Reasoning {
+			parts = append(parts, a.tr("支持思考", "Reasoning"))
+		}
+		if info.ToolCall {
+			parts = append(parts, a.tr("工具调用", "Tool use"))
+		}
+
+		var children []core.Node
+		if len(parts) > 0 {
+			children = append(children, core.View{
+				TestID: "settings-llm-model-meta",
+				Style:  core.Style{Padding: core.Edges{Top: 10}, Width: core.Pct(100)},
+				Children: []core.Node{
+					bodyText(strings.Join(parts, " · "), 11.5, ui.Regular, colors.TextMuted),
+				},
+			})
+		}
+		if info.Reasoning && len(info.ReasoningEfforts) > 0 {
+			curEffort := strings.TrimSpace(a.draftSettings.LLMReasoningEffort)
+			effortChips := make([]core.Node, 0, len(info.ReasoningEfforts)+1)
+			effortChips = append(effortChips, a.settingsChoiceChip(
+				colors,
+				"llm-effort-auto",
+				a.tr("默认", "Default"),
+				curEffort == "",
+				func() { a.setLLMReasoningEffort("") },
+			))
+			for _, eff := range info.ReasoningEfforts {
+				level := eff
+				effortChips = append(effortChips, a.settingsChoiceChip(
+					colors,
+					"llm-effort-"+level,
+					level,
+					strings.EqualFold(curEffort, level),
+					func() { a.setLLMReasoningEffort(level) },
+				))
+			}
+			children = append(children, core.View{
+				TestID: "settings-llm-effort-row",
+				Style: core.Style{
+					Padding: core.Edges{Top: 10},
+					Gap:     6,
+					Width:   core.Pct(100),
+				},
+				Children: []core.Node{
+					bodyText(a.tr("思考强度", "Reasoning Effort"), 12, ui.Medium, colors.TextMuted),
+					core.View{
+						Style:    core.Style{Direction: core.Row, Wrap: core.Wrap, Gap: 8},
+						Children: effortChips,
+					},
+				},
+			})
+		}
+		if len(children) == 0 {
+			return nil
+		}
+		return core.View{
+			Style:    core.Style{Width: core.Pct(100)},
+			Children: children,
+		}
+	})
+
+	modelFieldContent := core.View{
+		Style: core.Style{Width: core.Pct(100)},
+		Children: []core.Node{
 			core.View{
 				Style: core.Style{
 					Direction:      core.Row,
@@ -233,73 +417,111 @@ func (a *AppState) settingsModelCategory(cx *core.Scope, colors ThemeTokens) ui.
 					Width:          core.Pct(100),
 				},
 				Children: []core.Node{
-					bodyText(a.tr("服务预设", "Provider"), 13, ui.Regular, colors.Text),
-					presetTabs,
+					bodyText(a.tr("模型名称", "Model"), 13, ui.Regular, colors.Text),
+					a.settingsTextInput("settings-model", a.tr("模型名称", "Model"), "gpt-6.1-sol", a.draftModel, false, true, 276),
 				},
 			},
-			protocolRow,
+			modelChipsRow,
+			modelMetaAndEffortRow,
 		},
+	}
+
+	statusPill := func(testID, text string, ok bool) core.Node {
+		return core.View{
+			TestID: testID,
+			Style: core.Style{
+				Padding:      core.Symmetric(4, 10),
+				CornerRadius: radiusPill,
+				FlexShrink:   core.Shrink(1),
+			},
+			StyleFunc: func() core.Style {
+				if ok {
+					return core.Style{Background: colors.SuccessTint()}
+				}
+				return core.Style{Background: colors.ErrorTint()}
+			},
+			Children: []core.Node{
+				bodyText(text, 11.5, ui.Medium, func() core.Color {
+					if ok {
+						return colors.Success()
+					}
+					return colors.Error()
+				}),
+			},
+		}
 	}
 
 	testConnectionContent := region(cx, func() string {
 		a.track()
-		return fmt.Sprintf("%v|%v|%s|%s", a.testingLLM, a.llmTestOK, a.llmTestStatus, a.settings.UILanguage)
+		return fmt.Sprintf("%v|%v|%s|%v|%v|%s|%s",
+			a.fetchingModels, a.modelsFetchOK, a.modelsFetchStatus,
+			a.testingLLM, a.llmTestOK, a.llmTestStatus,
+			a.settings.UILanguage,
+		)
 	}, func(cx *core.Scope) core.Node {
-		var rightNodes []core.Node
+		var statusNodes []core.Node
+		if a.modelsFetchStatus != "" {
+			statusNodes = append(statusNodes, statusPill("settings-fetch-models-status", a.modelsFetchStatus, a.modelsFetchOK))
+		}
 		if a.llmTestStatus != "" {
-			statusText := a.llmTestStatus
-			ok := a.llmTestOK
-			rightNodes = append(rightNodes, core.View{
-				TestID: "settings-test-llm-status",
-				Style: core.Style{
-					Padding:      core.Symmetric(4, 10),
-					CornerRadius: radiusPill,
-					FlexShrink:   core.Shrink(1),
+			statusNodes = append(statusNodes, statusPill("settings-test-llm-status", a.llmTestStatus, a.llmTestOK))
+		}
+
+		btnRow := core.View{
+			Style: core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Wrap: core.Wrap, Gap: 8},
+			Children: []core.Node{
+				ui.Button{
+					TestID:    "settings-fetch-models-btn",
+					Text:      a.tr("在线获取最新模型", "Fetch Latest Models"),
+					BusyLabel: a.tr("查询中…", "Fetching…"),
+					Icon:      lucide.RefreshCw,
+					Variant:   ui.ButtonSecondary,
+					Busy: func() bool {
+						a.track()
+						return a.fetchingModels
+					},
+					OnPress: a.fetchLatestLLMModels,
 				},
-				StyleFunc: func() core.Style {
-					if ok {
-						return core.Style{Background: colors.SuccessTint()}
-					}
-					return core.Style{Background: colors.ErrorTint()}
+				ui.Button{
+					TestID:    "settings-test-llm-btn",
+					Text:      a.tr("测试连接", "Test Connection"),
+					BusyLabel: a.tr("测试中…", "Testing…"),
+					Icon:      lucide.Plug,
+					Variant:   ui.ButtonSecondary,
+					Busy: func() bool {
+						a.track()
+						return a.testingLLM
+					},
+					OnPress: a.testLLMConnection,
+				},
+			},
+		}
+
+		children := []core.Node{
+			core.View{
+				Style: core.Style{
+					Direction:      core.Row,
+					AlignItems:     core.AlignCenter,
+					JustifyContent: core.JustifySpaceBetween,
+					Wrap:           core.Wrap,
+					Gap:            10,
+					Width:          core.Pct(100),
 				},
 				Children: []core.Node{
-					bodyText(statusText, 11.5, ui.Medium, func() core.Color {
-						if ok {
-							return colors.Success()
-						}
-						return colors.Error()
-					}),
+					bodyText(a.tr("连接检测", "Connection"), 13, ui.Regular, colors.Text),
+					btnRow,
 				},
+			},
+		}
+		if len(statusNodes) > 0 {
+			children = append(children, core.View{
+				Style:    core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Wrap: core.Wrap, Gap: 8},
+				Children: statusNodes,
 			})
 		}
-		rightNodes = append(rightNodes, ui.Button{
-			TestID:    "settings-test-llm-btn",
-			Text:      a.tr("测试连接", "Test Connection"),
-			BusyLabel: a.tr("测试中…", "Testing…"),
-			Icon:      lucide.Plug,
-			Variant:   ui.ButtonSecondary,
-			Busy: func() bool {
-				a.track()
-				return a.testingLLM
-			},
-			OnPress: a.testLLMConnection,
-		})
 		return core.View{
-			Style: core.Style{
-				Direction:      core.Row,
-				AlignItems:     core.AlignCenter,
-				JustifyContent: core.JustifySpaceBetween,
-				Wrap:           core.Wrap,
-				Gap:            10,
-				Width:          core.Pct(100),
-			},
-			Children: []core.Node{
-				bodyText(a.tr("连接检测", "Connection"), 13, ui.Regular, colors.Text),
-				core.View{
-					Style:    core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Wrap: core.Wrap, Gap: 8},
-					Children: rightNodes,
-				},
-			},
+			Style:    core.Style{Gap: 8, Width: core.Pct(100)},
+			Children: children,
 		}
 	})
 
@@ -313,10 +535,14 @@ func (a *AppState) settingsModelCategory(cx *core.Scope, colors ThemeTokens) ui.
 				Title: a.tr("服务与协议", "Provider"),
 				Items: []ui.SettingsItem{
 					{
-						ID:       "preset",
-						Title:    a.tr("服务预设", "Provider"),
-						Keywords: []string{"provider", "preset", "openai", "deepseek", "anthropic", "custom", "protocol", "api", "协议", "服务预设", "自定义", "模型"},
-						Content:  providerContent,
+						ID:    "preset",
+						Title: a.tr("服务预设", "Provider"),
+						Keywords: []string{
+							"provider", "preset", "deepseek", "qwen", "通义千问", "doubao", "豆包", "zhipu", "智谱", "glm",
+							"kimi", "moonshot", "minimax", "openai", "anthropic", "claude", "gemini", "google",
+							"xai", "grok", "mistral", "custom", "protocol", "api", "协议", "服务预设", "国内", "国外", "自定义", "模型",
+						},
+						Content: providerContent,
 					},
 				},
 			},
@@ -339,13 +565,13 @@ func (a *AppState) settingsModelCategory(cx *core.Scope, colors ThemeTokens) ui.
 					{
 						ID:       "model-name",
 						Title:    a.tr("模型名称", "Model"),
-						Keywords: []string{"model", "llm", "gpt", "claude", "deepseek", "模型"},
-						Control:  a.settingsTextInput("settings-model", a.tr("模型名称", "Model"), "gpt-5-mini", a.draftModel, false, true, 276),
+						Keywords: []string{"model", "llm", "gpt", "claude", "deepseek", "gemini", "qwen", "glm", "kimi", "minimax", "grok", "mistral", "effort", "thinking", "reasoning", "最新", "模型", "思考", "推理", "上下文"},
+						Content:  modelFieldContent,
 					},
 					{
 						ID:       "test-connection",
 						Title:    a.tr("测试连接", "Test Connection"),
-						Keywords: []string{"test", "connection", "verify", "ping", "测试", "连接"},
+						Keywords: []string{"test", "connection", "verify", "ping", "fetch", "models", "online", "latest", "测试", "连接", "在线", "获取"},
 						Content:  testConnectionContent,
 					},
 				},
@@ -354,7 +580,6 @@ func (a *AppState) settingsModelCategory(cx *core.Scope, colors ThemeTokens) ui.
 	}
 }
 
-// Category 2: Transcription (语音转录)
 func (a *AppState) settingsASRCategory(cx *core.Scope, colors ThemeTokens) ui.SettingsCategory {
 	engineList := region(cx, func() string {
 		a.track()
@@ -670,11 +895,253 @@ func (a *AppState) settingsASRCategory(cx *core.Scope, colors ThemeTokens) ui.Se
 	}
 }
 
+func (a *AppState) searchProviderDescription(providerID string) string {
+	switch providerID {
+	case "bocha":
+		return a.tr(
+			"国内联网搜索接口，适合中文资讯与专有名词核验，需填写 API Key",
+			"Chinese web search API for factual and entity verification. API key required.",
+		)
+	case "tavily":
+		return a.tr(
+			"面向 Agent 的联网检索与正文提取接口，需填写 API Key",
+			"Web search and page extraction API for agents. API key required.",
+		)
+	case "exa":
+		return a.tr(
+			"语义与关键词联网检索及网页正文提取接口，需填写 API Key",
+			"Web search and content extraction API. API key required.",
+		)
+	case "brave":
+		return a.tr(
+			"Brave 独立索引网页搜索接口，需填写 API Key",
+			"Brave independent web index search API. API key required.",
+		)
+	case "serper":
+		return a.tr(
+			"Google 搜索结果接口，需填写 API Key",
+			"Google SERP API via Serper. API key required.",
+		)
+	case "searxng":
+		return a.tr(
+			"自建开源元搜索实例，填写实例地址并启用 JSON 输出即可使用",
+			"Self-hosted SearXNG instance with JSON format enabled.",
+		)
+	default:
+		return a.tr(
+			"默认服务，用于转录文本专有名词纠偏与翻译译名校对；免密钥可直接用，填写 API Key 可提升额度",
+			"Default search for transcript correction and translation proofreading. Works without an API key; add a key for higher limits.",
+		)
+	}
+}
+
+func (a *AppState) settingsSearchCategory(cx *core.Scope, colors ThemeTokens) ui.SettingsCategory {
+	providerContent := region(cx, func() string {
+		a.track()
+		return fmt.Sprintf("%s|%s", a.activeSearchProviderID(), a.settings.UILanguage)
+	}, func(cx *core.Scope) core.Node {
+		activeID := a.activeSearchProviderID()
+		var chips []core.Node
+		for _, p := range search.Providers() {
+			pID := p.ID
+			label := a.tr(p.NameZH, p.NameEN)
+			chips = append(chips, a.settingsChoiceChip(colors, "search-provider-"+pID, label, activeID == pID, func() {
+				a.applySearchProviderPreset(pID)
+			}))
+		}
+		return core.View{
+			Style: core.Style{Gap: 10, Width: core.Pct(100)},
+			Children: []core.Node{
+				core.View{
+					Style:    core.Style{Direction: core.Row, Wrap: core.Wrap, Gap: 8},
+					Children: chips,
+				},
+				bodyText(a.searchProviderDescription(activeID), 11.5, ui.Regular, colors.TextMuted),
+			},
+		}
+	})
+
+	baseURLControl := region(cx, func() string {
+		a.track()
+		return fmt.Sprintf("%s|%s", a.activeSearchProviderID(), a.settings.UILanguage)
+	}, func(cx *core.Scope) core.Node {
+		spec, ok := search.ProviderByID(a.activeSearchProviderID())
+		placeholder := "https://api.anysearch.com"
+		if ok && spec.BaseURL != "" {
+			placeholder = spec.BaseURL
+		}
+		return a.settingsTextInput("settings-search-base-url", "Base URL", placeholder, a.draftSearchBaseURL, false, true, 276)
+	})
+
+	apiKeyControl := region(cx, func() string {
+		a.track()
+		return fmt.Sprintf("%s|%s", a.activeSearchProviderID(), a.settings.UILanguage)
+	}, func(cx *core.Scope) core.Node {
+		spec, _ := search.ProviderByID(a.activeSearchProviderID())
+		placeholder := a.tr("可选（免密钥可用）", "Optional (works without key)")
+		if spec.RequiresAPIKey {
+			placeholder = a.tr("必填", "Required")
+		}
+		return a.settingsTextInput("settings-search-api-key", "API Key", placeholder, a.draftSearchAPIKey, true, true, 276)
+	})
+
+	statusPill := func(testID, text string, ok bool) core.Node {
+		return core.View{
+			TestID: testID,
+			Style: core.Style{
+				Padding:      core.Symmetric(4, 10),
+				CornerRadius: radiusPill,
+				FlexShrink:   core.Shrink(1),
+			},
+			StyleFunc: func() core.Style {
+				if ok {
+					return core.Style{Background: colors.SuccessTint()}
+				}
+				return core.Style{Background: colors.ErrorTint()}
+			},
+			Children: []core.Node{
+				bodyText(text, 11.5, ui.Medium, func() core.Color {
+					if ok {
+						return colors.Success()
+					}
+					return colors.Error()
+				}),
+			},
+		}
+	}
+
+	testSearchContent := region(cx, func() string {
+		a.track()
+		return fmt.Sprintf("%v|%v|%s|%s", a.testingSearch, a.searchTestOK, a.searchTestStatus, a.settings.UILanguage)
+	}, func(cx *core.Scope) core.Node {
+		children := []core.Node{
+			core.View{
+				Style: core.Style{
+					Direction:      core.Row,
+					AlignItems:     core.AlignCenter,
+					JustifyContent: core.JustifySpaceBetween,
+					Wrap:           core.Wrap,
+					Gap:            10,
+					Width:          core.Pct(100),
+				},
+				Children: []core.Node{
+					bodyText(a.tr("连接检测", "Connection"), 13, ui.Regular, colors.Text),
+					ui.Button{
+						TestID:    "settings-test-search-btn",
+						Text:      a.tr("测试搜索", "Test Search"),
+						BusyLabel: a.tr("测试中…", "Testing…"),
+						Icon:      lucide.Plug,
+						Variant:   ui.ButtonSecondary,
+						Busy: func() bool {
+							a.track()
+							return a.testingSearch
+						},
+						OnPress: a.testSearchConnection,
+					},
+				},
+			},
+		}
+		if a.searchTestStatus != "" {
+			children = append(children, core.View{
+				Style:    core.Style{Direction: core.Row, AlignItems: core.AlignCenter, Wrap: core.Wrap, Gap: 8},
+				Children: []core.Node{statusPill("settings-test-search-status", a.searchTestStatus, a.searchTestOK)},
+			})
+		}
+		return core.View{
+			Style:    core.Style{Gap: 8, Width: core.Pct(100)},
+			Children: children,
+		}
+	})
+
+	return ui.SettingsCategory{
+		ID:    "search",
+		Title: a.tr("联网搜索", "Web Search"),
+		Icon:  lucide.Search,
+		Groups: []ui.SettingsGroup{
+			{
+				ID:    "search-provider",
+				Title: a.tr("搜索服务", "Search Provider"),
+				Items: []ui.SettingsItem{
+					{
+						ID:    "search-preset",
+						Title: a.tr("搜索服务", "Search Provider"),
+						Keywords: []string{
+							"search", "web", "anysearch", "bocha", "博查", "tavily", "exa",
+							"brave", "serper", "google", "searxng", "联网", "搜索", "纠偏", "校对", "译名",
+						},
+						Content: providerContent,
+					},
+				},
+			},
+			{
+				ID:    "search-credentials",
+				Title: a.tr("接口配置", "Credentials"),
+				Items: []ui.SettingsItem{
+					{
+						ID:       "search-base-url",
+						Title:    "Base URL",
+						Keywords: []string{"search", "base", "url", "endpoint", "anysearch", "searxng", "搜索", "地址", "接口"},
+						Control:  baseURLControl,
+					},
+					{
+						ID:       "search-api-key",
+						Title:    "API Key",
+						Keywords: []string{"search", "api", "key", "token", "anysearch", "bocha", "tavily", "exa", "brave", "serper", "搜索", "密钥"},
+						Control:  apiKeyControl,
+					},
+					{
+						ID:       "search-test-connection",
+						Title:    a.tr("测试连接", "Test Connection"),
+						Keywords: []string{"search", "test", "connection", "ping", "verify", "测试", "搜索", "连接"},
+						Content:  testSearchContent,
+					},
+				},
+			},
+		},
+	}
+}
+
+func (a *AppState) settingsChoiceChip(colors ThemeTokens, testID, label string, active bool, onPress func()) core.Node {
+	return base.Button{
+		TestID:   testID,
+		Label:    label,
+		Selected: func() bool { return active },
+		OnPress:  func(core.PressEvent) { onPress() },
+		Style: core.Style{
+			Height:         core.Pt(28),
+			Padding:        core.Symmetric(0, 11),
+			CornerRadius:   radiusControl,
+			BorderWidth:    1,
+			AlignItems:     core.AlignCenter,
+			JustifyContent: core.JustifyCenter,
+		},
+		StyleFunc: func() core.Style {
+			if active {
+				return core.Style{Background: colors.AccentTint(), BorderColor: colors.Accent()}
+			}
+			return core.Style{
+				Background:  colors.Surface2(),
+				BorderColor: colors.Border(),
+				Hover:       &core.Style{Background: colors.Surface3()},
+			}
+		},
+		Children: []core.Node{
+			bodyText(label, 12, ui.Medium, func() core.Color {
+				if active {
+					return colors.AccentText()
+				}
+				return colors.TextMuted()
+			}),
+		},
+	}
+}
+
 func (a *AppState) settingsModelChip(colors ThemeTokens, testID, label string, active bool, onPress func()) core.Node {
 	return base.Button{
-		TestID:  testID,
-		Label:   label,
-		OnPress: func(core.PressEvent) { onPress() },
+		TestID:   testID,
+		Label:    label,
+		Selected: func() bool { return active },
+		OnPress:  func(core.PressEvent) { onPress() },
 		Style: core.Style{
 			Height:         core.Pt(28),
 			Padding:        core.Symmetric(0, 11),
@@ -709,11 +1176,11 @@ func (a *AppState) asrEngineDescription(eng contracts.ASREngineInfo) string {
 	case "macos-mlx":
 		return a.tr("Apple Silicon 原生加速，统一内存高效转录", "Apple Silicon native acceleration via MLX")
 	case "macos-whisper-coreml":
-		return a.tr("macOS 零 Python 原生加速（CoreML + Metal）", "Zero-Python macOS native acceleration (CoreML + Metal)")
+		return a.tr("macOS 零 Python 原生加速（SenseVoice / Qwen3-ASR / X-ASR / Whisper）", "Zero-Python macOS native acceleration (SenseVoice / Qwen3-ASR / X-ASR / Whisper)")
 	case "windows-whisper-vulkan":
-		return a.tr("Windows GPU 加速（Vulkan），本地离线高精度", "Windows Vulkan GPU acceleration for offline speech")
+		return a.tr("Windows GPU 加速（SenseVoice / Qwen3-ASR / X-ASR / Whisper）", "Windows Vulkan GPU acceleration (SenseVoice / Qwen3-ASR / X-ASR / Whisper)")
 	case "windows-whisper-cuda":
-		return a.tr("Windows NVIDIA CUDA 独显加速，适合长视频", "Windows NVIDIA CUDA acceleration for long media")
+		return a.tr("Windows NVIDIA CUDA 独显加速（SenseVoice / Qwen3-ASR / X-ASR / Whisper）", "Windows NVIDIA CUDA acceleration (SenseVoice / Qwen3-ASR / X-ASR / Whisper)")
 	case "windows-onnx-directml":
 		return a.tr("Windows DirectML 双语低延迟推理，兼容核显", "Windows DirectML fast bilingual inference")
 	case "cloud-openai":
@@ -874,7 +1341,6 @@ func (a *AppState) asrEngineRadioRow(colors ThemeTokens, eng contracts.ASREngine
 	}
 }
 
-// Category 3: Media Tools (媒体工具)
 func (a *AppState) settingsToolsCategory(cx *core.Scope, colors ThemeTokens) ui.SettingsCategory {
 	toolchainList := region(cx, func() string {
 		a.track()
@@ -1118,7 +1584,7 @@ func (a *AppState) settingsToolsCategory(cx *core.Scope, colors ThemeTokens) ui.
 					{
 						ID:       "binaries",
 						Title:    a.tr("媒体工具链", "Toolchain"),
-						Keywords: []string{"yt-dlp", "ffmpeg", "deno", "update", "binary", "tool", "工具", "更新"},
+						Keywords: []string{"yt-dlp", "ffmpeg", "deno", "crispasr", "update", "binary", "tool", "工具", "更新", "语音"},
 						Content:  toolchainList,
 					},
 				},
@@ -1167,12 +1633,13 @@ func (a *AppState) toolDescription(t ToolStatusInfo) string {
 		return a.tr("音频重采样 16kHz 单声道与分片处理", "16kHz mono audio resampling and chunking")
 	case "deno":
 		return a.tr("YouTube JS 签名挑战运行时", "JavaScript runtime for YouTube extraction")
+	case "crispasr":
+		return a.tr("多模型本地语音转录引擎（SenseVoice / Qwen3-ASR / X-ASR / Whisper）", "Unified local ASR engine (SenseVoice / Qwen3-ASR / X-ASR / Whisper)")
 	default:
 		return t.Detail
 	}
 }
 
-// Category 4: General (通用)
 func (a *AppState) settingsGeneralCategory(cx *core.Scope, _ ThemeTokens) ui.SettingsCategory {
 	appearanceTabs := ui.Tabs[string]{
 		TestID:  "settings-theme-tabs",
