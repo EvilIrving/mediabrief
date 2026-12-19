@@ -99,7 +99,8 @@ func ClassifyToolAccess(toolName string) ToolAccess {
 		"extract_audio",
 		"write_file",
 		"delete_file",
-		"save_artifact":
+		"save_artifact",
+		"apply_transcript_edits":
 		return ToolAccessWrite
 	}
 	if strings.HasPrefix(name, "write_") ||

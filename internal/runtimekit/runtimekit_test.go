@@ -240,6 +240,12 @@ func TestRedactString(t *testing.T) {
 			mustNotHave: []string{"abc1234567890", "XYZ987654321"},
 		},
 		{
+			name:        "tavily and brave search keys",
+			in:          "tavily=tvly-dev-AbCdEf123456 brave=bsa_ZyXwVu987654321 search_api_key=customSearchSecret77",
+			mustContain: []string{"[REDACTED_KEY]", "search_api_key=[REDACTED]"},
+			mustNotHave: []string{"AbCdEf123456", "ZyXwVu987654321", "customSearchSecret77"},
+		},
+		{
 			name:        "bearer token",
 			in:          "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secretpayload.sig123",
 			mustContain: []string{"Bearer [REDACTED]"},
@@ -310,10 +316,11 @@ func TestDiagJournal_RedactionRotationAndSupportBundle(t *testing.T) {
 
 	// Log an entry containing secrets in both event and fields.
 	err = j.Error("llm", "request failed with Bearer superSecretBearer123", "sess-1", map[string]any{
-		"detail":    "key=sk-test-secret999999 cookie=myCookieVal SESSDATA=biliSecret42 path=/Users/alice/video.mp4",
-		"api_key":   "should-be-masked-by-key-name",
-		"status":    429,
-		"retryable": true,
+		"detail":         "key=sk-test-secret999999 cookie=myCookieVal SESSDATA=biliSecret42 path=/Users/alice/video.mp4",
+		"api_key":        "should-be-masked-by-key-name",
+		"search_api_key": "search-key-masked-by-name",
+		"status":         429,
+		"retryable":      true,
 	})
 	if err != nil {
 		t.Fatalf("j.Error failed: %v", err)
@@ -325,7 +332,7 @@ func TestDiagJournal_RedactionRotationAndSupportBundle(t *testing.T) {
 		t.Fatalf("read diag.jsonl: %v", err)
 	}
 	text := string(rawActive)
-	for _, secret := range []string{"superSecretBearer123", "secret999999", "myCookieVal", "biliSecret42", "should-be-masked-by-key-name", "/Users/alice"} {
+	for _, secret := range []string{"superSecretBearer123", "secret999999", "myCookieVal", "biliSecret42", "should-be-masked-by-key-name", "search-key-masked-by-name", "/Users/alice"} {
 		if strings.Contains(text, secret) {
 			t.Fatalf("diag.jsonl leaked secret %q: %s", secret, text)
 		}
@@ -339,6 +346,9 @@ func TestDiagJournal_RedactionRotationAndSupportBundle(t *testing.T) {
 	}
 	if parsed.Fields["api_key"] != "[REDACTED]" {
 		t.Errorf("api_key field = %v, want [REDACTED]", parsed.Fields["api_key"])
+	}
+	if parsed.Fields["search_api_key"] != "[REDACTED]" {
+		t.Errorf("search_api_key field = %v, want [REDACTED]", parsed.Fields["search_api_key"])
 	}
 
 	// Write enough entries concurrently to trigger more than 5 rotations and verify race safety.
@@ -473,6 +483,14 @@ func TestToolLedger_FiveStateTransitions(t *testing.T) {
 	}
 	if got := ClassifyToolAccess("probe_url"); got != ToolAccessRead {
 		t.Errorf("ClassifyToolAccess(probe_url) = %q, want read", got)
+	}
+	if got := ClassifyToolAccess("apply_transcript_edits"); got != ToolAccessWrite {
+		t.Errorf("ClassifyToolAccess(apply_transcript_edits) = %q, want write", got)
+	}
+	for _, readTool := range []string{"web_search", "web_batch_search", "web_extract", "search_sub_domains", "read_transcript"} {
+		if got := ClassifyToolAccess(readTool); got != ToolAccessRead {
+			t.Errorf("ClassifyToolAccess(%q) = %q, want read", readTool, got)
+		}
 	}
 
 	// 1. pending -> running -> done (read tool with tainted input from external webpage)

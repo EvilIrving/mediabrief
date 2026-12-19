@@ -491,8 +491,8 @@ func writeZipEntry(zw *zip.Writer, name string, content []byte, modTime time.Tim
 
 var (
 	reBearerToken  = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=:-]+`)
-	reSecretKey    = regexp.MustCompile(`\bsk(?:-[A-Za-z0-9_-]{6,}|_(?:live|test)_[A-Za-z0-9_-]{6,})`)
-	reKeyValueAuth = regexp.MustCompile(`(?i)\b(api[_-]?key|access_token|refresh_token|client_secret)("?\s*[=:]\s*"?)([^\s&;,"'}\]]+)("?)`)
+	reSecretKey    = regexp.MustCompile(`\b(?:sk(?:-[A-Za-z0-9_-]{6,}|_(?:live|test)_[A-Za-z0-9_-]{6,})|AIza[A-Za-z0-9_-]{12,}|AQ\.[A-Za-z0-9_.-]{16,}|tvly-[A-Za-z0-9_-]{6,}|bsa_[A-Za-z0-9_-]{6,})`)
+	reKeyValueAuth = regexp.MustCompile(`(?i)\b((?:search[_-]?)?api[_-]?key|access_token|refresh_token|client_secret)("?\s*[=:]\s*"?)([^\s&;,"'}\]]+)("?)`)
 	reCookieHeader = regexp.MustCompile(`(?i)\b(set-cookie|cookie)\s*:\s*([^\r\n"]+)`)
 	reCookieParam  = regexp.MustCompile(`(?i)\b(cookie)\s*=\s*([^\s&;,"'}\]]+)`)
 	reSessionToken = regexp.MustCompile(`(?i)\b(SESSDATA|bili_jct|DedeUserID__ckMd5)\s*=\s*([^\s&;,"'}\]]+)`)
