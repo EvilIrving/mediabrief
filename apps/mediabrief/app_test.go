@@ -82,8 +82,7 @@ func TestEmptyStartZeroClutterAgioModelPickerAndFileDrop(t *testing.T) {
 		"theme-toggle-btn",
 		"sidebar",
 		"sidebar-search-input",
-		"sidebar-agent-status",
-		"sidebar-asr-status",
+		"sidebar-runtime-status",
 	} {
 		app.WaitFor("id:"+id, 3*time.Second)
 	}
@@ -111,7 +110,7 @@ func TestEmptyStartZeroClutterAgioModelPickerAndFileDrop(t *testing.T) {
 	}
 
 	// Verify Agio discovers demo Coding Agent CLIs and displays ready status in sidebar.
-	app.WaitFor("text:Claude Code · 已就绪", 3*time.Second)
+	app.WaitFor("text:已就绪", 3*time.Second)
 
 	// Toggle summary mode to two_step and verify instant persistence.
 	app.Press("id:mode-two-step")
@@ -156,7 +155,7 @@ func TestNativeMenuBarAndKeyboardShortcuts(t *testing.T) {
 	demo := NewDemoBackend()
 	demo.stepDelay = 0
 	state, app := startTestApp(t, demo)
-	app.WaitFor("text:Claude Code · 已就绪", 3*time.Second)
+	app.WaitFor("text:已就绪", 3*time.Second)
 
 	app.Key("mod+,")
 	app.WaitFor("id:settings-dialog", 2*time.Second)
@@ -223,18 +222,38 @@ func TestNativeMenuBarAndKeyboardShortcuts(t *testing.T) {
 
 	app.Key("mod+n")
 	app.WaitFor("id:empty-view", 2*time.Second)
+	app.WaitUntil(2*time.Second, func() bool {
+		v := app.Find("id:empty-url-input")
+		return v != nil && v.Focused
+	})
+
+	// Focusing sidebar search on Empty Start, then starting a new session refocuses empty-url-input.
+	app.Key("mod+f")
+	app.WaitUntil(2*time.Second, func() bool {
+		v := app.Find("id:sidebar-search-input")
+		return v != nil && v.Focused
+	})
+	app.Key("mod+n")
+	app.WaitUntil(2*time.Second, func() bool {
+		v := app.Find("id:empty-url-input")
+		return v != nil && v.Focused
+	})
 
 	app.Press("id:session-item-" + sessID)
 	app.WaitFor("id:reader-pane", 2*time.Second)
 	app.ChooseMenu("文件", "新建会话")
 	app.WaitFor("id:empty-view", 2*time.Second)
+	app.WaitUntil(2*time.Second, func() bool {
+		v := app.Find("id:empty-url-input")
+		return v != nil && v.Focused
+	})
 }
 
 func TestSidebarContextMenuInlineRenameAndConfirmedDelete(t *testing.T) {
 	demo := NewDemoBackend()
 	demo.stepDelay = 0
 	state, app := startTestApp(t, demo)
-	app.WaitFor("text:Claude Code · 已就绪", 3*time.Second)
+	app.WaitFor("text:已就绪", 3*time.Second)
 
 	app.Type("id:empty-url-input", "https://www.xiaoyuzhoufm.com/episode/sidebar-demo")
 	app.Press("id:start-brief-btn")
@@ -309,7 +328,7 @@ func TestSettingsAgioCLIsBuiltinPresetsAndAllCategories(t *testing.T) {
 	demo.stepDelay = 0
 	demo.platformGOOS = "darwin"
 	state, app := startTestApp(t, demo)
-	app.WaitFor("text:Claude Code · 已就绪", 3*time.Second)
+	app.WaitFor("text:已就绪", 3*time.Second)
 
 	app.Press("id:open-settings-btn")
 	app.WaitFor("id:settings-dialog", 2*time.Second)
@@ -500,11 +519,11 @@ func TestSidebarASRStatusTracksRecommendedAndPendingInstall(t *testing.T) {
 	}
 	_, app := startTestApp(t, demo)
 
-	app.WaitFor("text:CoreML+Metal · 待安装", 2*time.Second)
-	dot := app.Find("id:sidebar-asr-dot")
+	app.WaitFor("text:转录待安装", 2*time.Second)
+	dot := app.Find("id:sidebar-runtime-dot")
 	theme := MediaBriefTheme()
 	if dot == nil || dot.Style.Background != theme.Dark.Accent {
-		t.Fatalf("expected amber dot next to 待安装, got %v", dot)
+		t.Fatalf("expected amber dot next to 转录待安装, got %v", dot)
 	}
 
 	app.Press("id:open-settings-btn")
@@ -522,7 +541,7 @@ func TestWindowsPlatformASREnginesRendered(t *testing.T) {
 	demo.platformGOOS = "windows"
 	_, app := startTestApp(t, demo)
 
-	app.WaitFor("text:Vulkan GPU · 已就绪", 2*time.Second)
+	app.WaitFor("text:已就绪", 2*time.Second)
 	app.Press("id:open-settings-btn")
 	app.WaitFor("id:settings-dialog", 2*time.Second)
 	app.Press("id:settings-nav-asr")
@@ -536,7 +555,7 @@ func TestAgioChatFlowCookiePickerGlossaryAndResizableSplitReader(t *testing.T) {
 	demo := NewDemoBackend()
 	demo.stepDelay = 5 * time.Millisecond
 	state, app := startTestApp(t, demo)
-	app.WaitFor("text:Claude Code · 已就绪", 3*time.Second)
+	app.WaitFor("text:已就绪", 3*time.Second)
 
 	var copied string
 	state.setClip = func(text string) { copied = text }
@@ -664,7 +683,7 @@ func TestErrorRecoveryUpdateYTDLPAndRetry(t *testing.T) {
 	demo.stepDelay = 0
 	demo.simulateError = "yt-dlp extractor outdated (HTTP 403)"
 	state, app := startTestApp(t, demo)
-	app.WaitFor("text:Claude Code · 已就绪", 3*time.Second)
+	app.WaitFor("text:已就绪", 3*time.Second)
 
 	app.Type("id:empty-url-input", "https://www.xiaoyuzhoufm.com/episode/retry-case")
 	app.Press("id:start-brief-btn")
@@ -771,7 +790,7 @@ func TestConcurrentSessionsDoNotCancelBackgroundRun(t *testing.T) {
 	demo := NewDemoBackend()
 	demo.stepDelay = 35 * time.Millisecond
 	state, app := startTestApp(t, demo)
-	app.WaitFor("text:Claude Code · 已就绪", 3*time.Second)
+	app.WaitFor("text:已就绪", 3*time.Second)
 
 	app.Type("id:empty-url-input", "https://www.xiaoyuzhoufm.com/episode/bg-run-1")
 	app.Press("id:start-brief-btn")

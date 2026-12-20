@@ -15,6 +15,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -229,6 +231,129 @@ func TestToolkit_InstallZipAndTarGzArchives(t *testing.T) {
 	gotDylib, err := os.ReadFile(filepath.Join(filepath.Dir(stDeno.Path), "libc2pa_c.dylib"))
 	if err != nil || string(gotDylib) != "fake-c2pa-dylib" {
 		t.Errorf("expected companion libc2pa_c.dylib extracted next to binary, err=%v data=%q", err, string(gotDylib))
+	}
+}
+
+func TestToolkit_CrispASRMirrorsAndFallbackAndDedup(t *testing.T) {
+	platforms := [][2]string{
+		{"darwin", "arm64"},
+		{"darwin", "amd64"},
+		{"windows", "amd64"},
+		{"windows", "arm64"},
+	}
+	for _, p := range platforms {
+		tk := &Toolkit{GOOS: p[0], GOARCH: p[1]}
+		spec, err := tk.DownloadSpecFor(ToolCrispASR)
+		if err != nil {
+			t.Fatalf("DownloadSpecFor(crispasr) %s/%s: %v", p[0], p[1], err)
+		}
+		if len(spec.SHA256) != 64 || len(spec.MirrorURLs) == 0 {
+			t.Fatalf("expected pinned sha256 and MirrorURLs for crispasr on %s/%s, got %+v", p[0], p[1], spec)
+		}
+		for _, toolID := range []string{ToolYTDLP, ToolFFmpeg, ToolDeno} {
+			s, err := tk.DownloadSpecFor(toolID)
+			if err != nil {
+				t.Fatalf("DownloadSpecFor(%s) %s/%s: %v", toolID, p[0], p[1], err)
+			}
+			if len(s.MirrorURLs) != 0 {
+				t.Fatalf("unpinned tool %s should not use third-party mirrors, got %v", toolID, s.MirrorURLs)
+			}
+		}
+	}
+
+	payload := []byte("#!/bin/sh\necho v0.8.61\n")
+	sum := sha256.Sum256(payload)
+	validSHA := hex.EncodeToString(sum[:])
+
+	var mu sync.Mutex
+	var order []string
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		order = append(order, r.URL.Path)
+		mu.Unlock()
+		hits.Add(1)
+		switch r.URL.Path {
+		case "/m1":
+			w.WriteHeader(http.StatusBadGateway)
+		case "/m2":
+			_, _ = w.Write([]byte("tampered"))
+		case "/origin":
+			time.Sleep(30 * time.Millisecond)
+			_, _ = w.Write(payload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	spec := DownloadSpec{
+		URL:        srv.URL + "/origin",
+		MirrorURLs: []string{srv.URL + "/m1", srv.URL + "/m2"},
+		SHA256:     validSHA,
+		BinaryName: "crispasr",
+	}
+
+	// Domestic default prefers mirrors first, rejects HTTP error and bad SHA256, then falls back to origin.
+	tk := NewToolkit(t.TempDir())
+	tk.GOOS = "darwin"
+	tk.GOARCH = "arm64"
+	tk.DisableSystemLookup = true
+	tk.HTTPClient = srv.Client()
+	tk.PreferredMirror = "modelscope"
+	tk.Specs = map[string]DownloadSpec{ToolCrispASR: spec}
+
+	st, err := tk.Ensure(context.Background(), ToolCrispASR, nil)
+	if err != nil || !st.Installed {
+		t.Fatalf("Ensure(crispasr) failed: st=%+v err=%v", st, err)
+	}
+	wantOrder := "/m1,/m2,/origin"
+	if got := strings.Join(order, ","); got != wantOrder {
+		t.Fatalf("expected mirror fallback order %q, got %q", wantOrder, got)
+	}
+
+	// Overseas mirror setting and proxy both try official origin first.
+	tkHF := &Toolkit{GOOS: "darwin", GOARCH: "arm64", PreferredMirror: "huggingface"}
+	if got := tkHF.downloadURLsForSpec(spec); got[0] != spec.URL {
+		t.Fatalf("expected origin first for huggingface mode, got %v", got)
+	}
+	tkProxy := &Toolkit{GOOS: "darwin", GOARCH: "arm64", PreferredMirror: "modelscope", ProxyURL: "http://127.0.0.1:7890"}
+	if got := tkProxy.downloadURLsForSpec(spec); got[0] != spec.URL {
+		t.Fatalf("expected origin first when proxy is set, got %v", got)
+	}
+
+	// Concurrent Ensure calls for the same tool deduplicate to a single download.
+	hits.Store(0)
+	tkDedup := NewToolkit(t.TempDir())
+	tkDedup.GOOS = "darwin"
+	tkDedup.GOARCH = "arm64"
+	tkDedup.DisableSystemLookup = true
+	tkDedup.HTTPClient = srv.Client()
+	tkDedup.PreferredMirror = "huggingface"
+	tkDedup.Specs = map[string]DownloadSpec{ToolCrispASR: {
+		URL:        srv.URL + "/origin",
+		SHA256:     validSHA,
+		BinaryName: "crispasr",
+	}}
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := tkDedup.Ensure(context.Background(), ToolCrispASR, nil)
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent Ensure error: %v", err)
+		}
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected 1 deduplicated download, got %d", got)
 	}
 }
 

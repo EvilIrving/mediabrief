@@ -116,7 +116,6 @@ func (a *AppState) emptyView(cx *core.Scope) core.Node {
 			Direction:      core.Row,
 			AlignItems:     core.AlignCenter,
 			JustifyContent: core.JustifyCenter,
-			Gap:            6,
 			Height:         core.Pt(32),
 			Padding:        core.Symmetric(0, 14),
 			CornerRadius:   radiusButton,
@@ -130,7 +129,6 @@ func (a *AppState) emptyView(cx *core.Scope) core.Node {
 		},
 		Children: []core.Node{
 			bodyText(a.tr("开始整理", "Start Brief"), 13, ui.Semibold, colors.OnAccent),
-			ui.Icon(lucide.ArrowUp, 14, colors.OnAccent),
 		},
 	}
 
@@ -202,6 +200,8 @@ func (a *AppState) emptyView(cx *core.Scope) core.Node {
 		Children: []core.Node{
 			core.Input{
 				TestID:      "empty-url-input",
+				Ref:         a.emptyInputRef,
+				AutoFocus:   true,
 				Label:       a.tr("音视频链接或整理指令", "Media URL or instruction"),
 				Value:       a.emptyInput.Get,
 				OnChange:    a.emptyInput.Set,

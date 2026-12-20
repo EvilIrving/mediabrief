@@ -74,6 +74,7 @@ type Backend interface {
 	TestLLMConnection(ctx context.Context, s contracts.Settings) (string, error)
 	ListLLMModels(ctx context.Context, s contracts.Settings) ([]string, error)
 	TestSearchConnection(ctx context.Context, s contracts.Settings) (string, error)
+	PrewarmASR(ctx context.Context) error
 	DownloadASRModel(ctx context.Context, modelID, mirror string) (string, error)
 	ExportArtifact(session contracts.Session, format string, destPath string) (string, error)
 	OpenFolder(path string) error
@@ -511,6 +512,8 @@ func (d *DemoBackend) TestSearchConnection(ctx context.Context, s contracts.Sett
 	}
 	return fmt.Sprintf("%s 连接正常", spec.NameEN), nil
 }
+
+func (d *DemoBackend) PrewarmASR(context.Context) error { return nil }
 
 func (d *DemoBackend) DownloadASRModel(ctx context.Context, modelID, _ string) (string, error) {
 	if err := d.waitStep(ctx); err != nil {

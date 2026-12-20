@@ -17,6 +17,7 @@ import (
 
 	"github.com/EvilIrving/mediabrief/internal/asr"
 	"github.com/EvilIrving/mediabrief/internal/contracts"
+	"github.com/EvilIrving/mediabrief/internal/media"
 	"github.com/EvilIrving/mediabrief/internal/mediamcp"
 	"github.com/EvilIrving/mediabrief/internal/pipeline"
 	"github.com/EvilIrving/mediabrief/internal/runtimekit"
@@ -403,9 +404,114 @@ func TestRealBackendTestLLMListModelsSearchAndDownloadASR(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DownloadASRModel: %v", err)
 	}
-	data, err := os.ReadFile(savedPath)
-	if err != nil || string(data) != "fake-ggml-model-payload" {
+	if data, err := os.ReadFile(savedPath); err != nil || string(data) != "fake-ggml-model-payload" {
 		t.Fatalf("unexpected downloaded model file: err=%v data=%q", err, string(data))
+	}
+}
+
+func TestPlanASREnsureAndPrewarmASR(t *testing.T) {
+	cases := []struct {
+		name      string
+		req       string
+		tr        asr.Transcriber
+		info      contracts.ASREngineInfo
+		err       error
+		wantCrisp bool
+		wantModel bool
+	}{
+		{name: "auto missing", req: "auto", err: errors.New("none"), wantCrisp: true, wantModel: true},
+		{name: "auto cloud fallback", req: "auto", info: contracts.ASREngineInfo{ID: asr.EngineCloudOpenAI, Installed: true}, wantCrisp: true, wantModel: true},
+		{name: "auto installed coreml", req: "auto", info: contracts.ASREngineInfo{ID: asr.EngineMacOSWhisperCoreML, Installed: true}, wantCrisp: false, wantModel: true},
+		{name: "auto installed cuda", req: "auto", info: contracts.ASREngineInfo{ID: asr.EngineWindowsWhisperCUDA, Installed: true}, wantCrisp: false, wantModel: true},
+		{name: "auto installed directml", req: "auto", info: contracts.ASREngineInfo{ID: asr.EngineWindowsONNXDirectML, Installed: true}, wantCrisp: false, wantModel: false},
+		{name: "explicit cloud skips prewarm", req: asr.EngineCloudOpenAI, info: contracts.ASREngineInfo{ID: asr.EngineCloudOpenAI, Installed: true}, wantCrisp: false, wantModel: false},
+		{name: "explicit cuda missing skips vulkan", req: asr.EngineWindowsWhisperCUDA, err: errors.New("missing"), wantCrisp: false, wantModel: false},
+		{name: "explicit cuda installed ensures model", req: asr.EngineWindowsWhisperCUDA, info: contracts.ASREngineInfo{ID: asr.EngineWindowsWhisperCUDA, Installed: true}, wantCrisp: false, wantModel: true},
+		{name: "explicit coreml missing installs", req: asr.EngineMacOSWhisperCoreML, err: errors.New("missing"), wantCrisp: true, wantModel: true},
+	}
+	for _, tc := range cases {
+		gotCrisp, gotModel := planASREnsure(tc.req, tc.tr, tc.info, tc.err)
+		if gotCrisp != tc.wantCrisp || gotModel != tc.wantModel {
+			t.Errorf("%s: got (%v,%v), want (%v,%v)", tc.name, gotCrisp, gotModel, tc.wantCrisp, tc.wantModel)
+		}
+	}
+
+	tmp := t.TempDir()
+	b, err := NewRealBackend(testAppDirs(tmp))
+	if err != nil {
+		t.Fatalf("NewRealBackend: %v", err)
+	}
+	defer b.Close()
+
+	var toolHits, modelHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/crispasr":
+			toolHits.Add(1)
+			_, _ = w.Write([]byte("#!/bin/sh\necho version: v0.8.61\n"))
+		case "/model":
+			modelHits.Add(1)
+			_, _ = w.Write([]byte("fake-model-bytes"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	b.toolkit.DisableSystemLookup = true
+	b.toolkit.HTTPClient = srv.Client()
+	b.toolkit.Specs = map[string]media.DownloadSpec{
+		media.ToolCrispASR: {
+			URL:        srv.URL + "/crispasr",
+			BinaryName: b.toolkit.PrivateBinaryPath(media.ToolCrispASR)[len(filepath.Dir(b.toolkit.PrivateBinaryPath(media.ToolCrispASR)))+1:],
+		},
+	}
+	b.models.HTTPClient = srv.Client()
+	b.models.Catalog = []asr.ModelSpec{{
+		ID:             asr.ModelSenseVoiceSmallQ8,
+		Name:           "SenseVoice",
+		Filename:       "sensevoice-small-q8_0.gguf",
+		HFMirrorURL:    srv.URL + "/model",
+		HuggingFaceURL: srv.URL + "/model",
+	}}
+	// Pre-seed VAD so the test stays completely offline.
+	vadPath := filepath.Join(b.dirs.ModelsDir, asr.DefaultVADSpec().Filename)
+	if err := os.WriteFile(vadPath, []byte("vad"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Explicit cloud-openai skips local downloads completely.
+	cfg, _ := b.LoadSettings()
+	cfg.ASREngine = asr.EngineCloudOpenAI
+	cfg.CloudASRURL = "https://example.invalid/v1"
+	cfg.CloudASRKey = "sk-test"
+	if err := b.SaveSettings(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.PrewarmASR(context.Background()); err != nil {
+		t.Fatalf("PrewarmASR(cloud-openai): %v", err)
+	}
+	if toolHits.Load() != 0 || modelHits.Load() != 0 {
+		t.Fatalf("expected zero downloads for cloud-openai, got tool=%d model=%d", toolHits.Load(), modelHits.Load())
+	}
+
+	// Explicit local engine downloads binary + model once, and second call is a cache hit.
+	cfg.ASREngine = asr.EngineMacOSWhisperCoreML
+	cfg.ASRModel = asr.ModelSenseVoiceSmallQ8
+	if err := b.SaveSettings(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.PrewarmASR(context.Background()); err != nil {
+		t.Fatalf("PrewarmASR(coreml): %v", err)
+	}
+	if toolHits.Load() != 1 || modelHits.Load() != 1 {
+		t.Fatalf("expected 1 tool + 1 model download, got tool=%d model=%d", toolHits.Load(), modelHits.Load())
+	}
+	if err := b.PrewarmASR(context.Background()); err != nil {
+		t.Fatalf("second PrewarmASR(coreml): %v", err)
+	}
+	if toolHits.Load() != 1 || modelHits.Load() != 1 {
+		t.Fatalf("expected cached second PrewarmASR without extra downloads, got tool=%d model=%d", toolHits.Load(), modelHits.Load())
 	}
 }
 

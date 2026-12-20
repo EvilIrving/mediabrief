@@ -10,7 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestCloudOpenAIBackend_MultipartVerboseJSON(t *testing.T) {
@@ -148,12 +151,15 @@ func TestModelManager_IsInstalled(t *testing.T) {
 }
 
 func TestDefaultCatalog_AllSpecsHaveVerifiedSHA256AndURLs(t *testing.T) {
-	for _, spec := range append(DefaultCatalog(), DefaultVADSpec()) {
+	for _, spec := range append(DefaultCatalog(), DefaultVADSpec(), FallbackVADSpec()) {
 		if len(strings.TrimSpace(spec.SHA256)) != 64 {
 			t.Errorf("model %q missing 64-hex SHA256: %q", spec.ID, spec.SHA256)
 		}
 		if spec.HuggingFaceURL == "" {
 			t.Errorf("model %q missing HuggingFaceURL", spec.ID)
+		}
+		if !strings.HasPrefix(spec.HFMirrorURL, "https://hf-mirror.com/") {
+			t.Errorf("model %q missing hf-mirror URL: %q", spec.ID, spec.HFMirrorURL)
 		}
 		if spec.Filename == "" || spec.SizeMB <= 0 {
 			t.Errorf("model %q invalid Filename/SizeMB: %+v", spec.ID, spec)
@@ -240,5 +246,103 @@ func TestModelManager_ModelScopeFallbackToHuggingFaceAndSHA256(t *testing.T) {
 	}
 	if _, ok := badMgr.ResolvePath(ModelSmallQ5); ok {
 		t.Fatalf("corrupted model should not be installed")
+	}
+}
+
+func TestModelManager_HFMirrorOrderAndConcurrentDedup(t *testing.T) {
+	weights := []byte("GGUF-SENSEVOICE-WEIGHTS-OK")
+	sum := sha256.Sum256(weights)
+	validSHA := hex.EncodeToString(sum[:])
+
+	spec := ModelSpec{
+		ID:             ModelSenseVoiceSmallQ8,
+		Filename:       "sensevoice-small-q8_0.gguf",
+		SHA256:         validSHA,
+		ModelScopeURL:  "https://modelscope.cn/example",
+		HFMirrorURL:    "https://hf-mirror.com/example",
+		HuggingFaceURL: "https://huggingface.co/example",
+	}
+	msOrder := orderedMirrorTargets(spec, MirrorModelScope)
+	if len(msOrder) != 3 || msOrder[0].name != MirrorModelScope || msOrder[1].name != MirrorHFMirror || msOrder[2].name != MirrorHuggingFace {
+		t.Fatalf("unexpected modelscope order: %+v", msOrder)
+	}
+	hfOrder := orderedMirrorTargets(spec, MirrorHuggingFace)
+	if len(hfOrder) != 3 || hfOrder[0].name != MirrorHuggingFace || hfOrder[1].name != MirrorHFMirror || hfOrder[2].name != MirrorModelScope {
+		t.Fatalf("unexpected huggingface order: %+v", hfOrder)
+	}
+
+	var mu sync.Mutex
+	var visited []string
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		visited = append(visited, r.URL.Path)
+		mu.Unlock()
+		hits.Add(1)
+		switch r.URL.Path {
+		case "/hfmirror-ok":
+			time.Sleep(30 * time.Millisecond)
+			_, _ = w.Write(weights)
+		case "/hfmirror-bad":
+			_, _ = w.Write([]byte("corrupt"))
+		case "/hf-ok":
+			_, _ = w.Write(weights)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Without ModelScopeURL, default domestic mode hits hf-mirror first without touching huggingface.co.
+	mgr := NewModelManager(t.TempDir())
+	mgr.HTTPClient = srv.Client()
+	mgr.Catalog = []ModelSpec{{
+		ID:             ModelSenseVoiceSmallQ8,
+		Filename:       "sensevoice-small-q8_0.gguf",
+		SHA256:         validSHA,
+		HFMirrorURL:    srv.URL + "/hfmirror-ok",
+		HuggingFaceURL: srv.URL + "/hf-ok",
+	}}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := mgr.Ensure(context.Background(), ModelSenseVoiceSmallQ8, MirrorModelScope, nil)
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent Ensure error: %v", err)
+		}
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("expected 1 deduplicated hf-mirror download, got %d (%v)", got, visited)
+	}
+	if strings.Join(visited, ",") != "/hfmirror-ok" {
+		t.Fatalf("expected only /hfmirror-ok, got %v", visited)
+	}
+
+	// Bad SHA256 on hf-mirror falls back to huggingface.
+	visited = nil
+	fbMgr := NewModelManager(t.TempDir())
+	fbMgr.HTTPClient = srv.Client()
+	fbMgr.Catalog = []ModelSpec{{
+		ID:             ModelSenseVoiceSmallQ8,
+		Filename:       "sensevoice-small-q8_0.gguf",
+		SHA256:         validSHA,
+		HFMirrorURL:    srv.URL + "/hfmirror-bad",
+		HuggingFaceURL: srv.URL + "/hf-ok",
+	}}
+	if _, err := fbMgr.Ensure(context.Background(), ModelSenseVoiceSmallQ8, MirrorModelScope, nil); err != nil {
+		t.Fatalf("expected fallback to huggingface after hf-mirror sha mismatch: %v", err)
+	}
+	if got := strings.Join(visited, ","); got != "/hfmirror-bad,/hf-ok" {
+		t.Fatalf("expected /hfmirror-bad,/hf-ok, got %q", got)
 	}
 }

@@ -333,7 +333,6 @@ func (a *AppState) settingsModelCategory(cx *core.Scope, colors ThemeTokens) ui.
 				ui.Button{
 					TestID:  "settings-refresh-agents-btn",
 					Text:    a.tr("重新扫描", "Rescan"),
-					Icon:    lucide.RefreshCw,
 					Size:    ui.SizeSmall,
 					Variant: ui.ButtonSecondary,
 					Busy:    func() bool { return st.Discovering },
@@ -558,7 +557,6 @@ func (a *AppState) settingsModelCategory(cx *core.Scope, colors ThemeTokens) ui.
 					TestID:    "settings-fetch-models-btn",
 					Text:      a.tr("获取模型列表", "Fetch Models"),
 					BusyLabel: a.tr("查询中…", "Fetching…"),
-					Icon:      lucide.RefreshCw,
 					Variant:   ui.ButtonSecondary,
 					Busy: func() bool {
 						a.track()
@@ -570,7 +568,6 @@ func (a *AppState) settingsModelCategory(cx *core.Scope, colors ThemeTokens) ui.
 					TestID:    "settings-test-llm-btn",
 					Text:      a.tr("测试连接", "Test Connection"),
 					BusyLabel: a.tr("测试中…", "Testing…"),
-					Icon:      lucide.Plug,
 					Variant:   ui.ButtonSecondary,
 					Busy: func() bool {
 						a.track()
@@ -945,7 +942,7 @@ func (a *AppState) settingsASRCategory(cx *core.Scope, colors ThemeTokens) ui.Se
 					a.setModelMirror(v)
 				},
 				Options: []ui.Option[string]{
-					{Value: "modelscope", Label: a.tr("ModelScope 优先", "ModelScope"), TestID: "mirror-modelscope"},
+					{Value: "modelscope", Label: a.tr("国内镜像优先", "China Mirrors"), TestID: "mirror-modelscope"},
 					{Value: "huggingface", Label: "HuggingFace", TestID: "mirror-huggingface"},
 				},
 			}
@@ -992,7 +989,6 @@ func (a *AppState) settingsASRCategory(cx *core.Scope, colors ThemeTokens) ui.Se
 					TestID:    "settings-download-model-btn",
 					Text:      a.tr("下载模型", "Download Model"),
 					BusyLabel: a.tr("下载中…", "Downloading…"),
-					Icon:      lucide.Download,
 					Variant:   ui.ButtonSecondary,
 					Busy: func() bool {
 						a.track()
@@ -1281,7 +1277,6 @@ func (a *AppState) settingsSearchCategory(cx *core.Scope, colors ThemeTokens) ui
 						TestID:    "settings-test-search-btn",
 						Text:      a.tr("测试搜索", "Test Search"),
 						BusyLabel: a.tr("测试中…", "Testing…"),
-						Icon:      lucide.Plug,
 						Variant:   ui.ButtonSecondary,
 						Busy: func() bool {
 							a.track()
@@ -1611,7 +1606,6 @@ func (a *AppState) settingsToolsCategory(cx *core.Scope, colors ThemeTokens) ui.
 					TestID:    "update-ytdlp-btn",
 					Text:      a.tr("更新", "Update"),
 					BusyLabel: a.tr("更新中…", "Updating…"),
-					Icon:      lucide.RefreshCw,
 					Variant:   ui.ButtonSecondary,
 					Size:      ui.SizeSmall,
 					Busy: func() bool {

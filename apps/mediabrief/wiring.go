@@ -59,6 +59,8 @@ type RealBackend struct {
 	agio          *filteredAgioBackend
 	skillDir      string
 	baseEnv       []string
+	prewarmCtx    context.Context
+	prewarmCancel context.CancelFunc
 
 	mu             sync.Mutex
 	settings       contracts.Settings
@@ -106,6 +108,7 @@ func NewRealBackend(dirs runtimekit.AppDirs) (*RealBackend, error) {
 	search.NormalizeSettings(&cfg)
 	cfg.SyncActiveProfiles()
 	tk.SetProxyURL(cfg.ProxyURL)
+	tk.SetPreferredMirror(cfg.ModelMirror)
 	mm.SetProxyURL(cfg.ProxyURL)
 
 	skillDir, err := mediamcp.EnsureSkillDir(filepath.Join(dirs.DataDir, "skills"))
@@ -113,6 +116,7 @@ func NewRealBackend(dirs runtimekit.AppDirs) (*RealBackend, error) {
 		return nil, err
 	}
 
+	prewarmCtx, prewarmCancel := context.WithCancel(context.Background())
 	b := &RealBackend{
 		dirs:           dirs,
 		store:          st,
@@ -122,6 +126,8 @@ func NewRealBackend(dirs runtimekit.AppDirs) (*RealBackend, error) {
 		models:         mm,
 		catalog:        cat,
 		skillDir:       skillDir,
+		prewarmCtx:     prewarmCtx,
+		prewarmCancel:  prewarmCancel,
 		settings:       cfg,
 		convBySession:  make(map[string]string),
 		sessionCookies: make(map[string]sessionCookieOverride),
@@ -219,6 +225,9 @@ func NewRealBackend(dirs runtimekit.AppDirs) (*RealBackend, error) {
 }
 
 func (b *RealBackend) Close() error {
+	if b.prewarmCancel != nil {
+		b.prewarmCancel()
+	}
 	var firstErr error
 	if b.agio != nil {
 		if err := b.agio.Close(); err != nil && firstErr == nil {
@@ -562,14 +571,15 @@ func (b *RealBackend) SaveSettings(s contracts.Settings) error {
 	b.settings = s.Clone()
 	b.mu.Unlock()
 
-	if prev.ProxyURL != s.ProxyURL {
-		b.toolkit.SetProxyURL(s.ProxyURL)
-		b.models.SetProxyURL(s.ProxyURL)
-		if b.catalog != nil {
-			b.catalog.SetProxyURL(s.ProxyURL)
-		}
-		if b.builtinDriver != nil {
-			b.builtinDriver.SetEnv(envWithProxy(b.baseEnv, s.ProxyURL))
+	if prev.ProxyURL != s.ProxyURL || prev.ModelMirror != s.ModelMirror {
+		b.syncDownloadClients(s)
+		if prev.ProxyURL != s.ProxyURL {
+			if b.catalog != nil {
+				b.catalog.SetProxyURL(s.ProxyURL)
+			}
+			if b.builtinDriver != nil {
+				b.builtinDriver.SetEnv(envWithProxy(b.baseEnv, s.ProxyURL))
+			}
 		}
 	}
 	if b.mcpSrv != nil {
@@ -709,8 +719,18 @@ func (b *RealBackend) ListToolsStatus(ctx context.Context) []ToolStatusInfo {
 	return out
 }
 
+func (b *RealBackend) syncDownloadClients(cfg contracts.Settings) {
+	if b.toolkit != nil {
+		b.toolkit.SetProxyURL(cfg.ProxyURL)
+		b.toolkit.SetPreferredMirror(cfg.ModelMirror)
+	}
+	if b.models != nil {
+		b.models.SetProxyURL(cfg.ProxyURL)
+	}
+}
+
 func (b *RealBackend) UpdateYTDLP(ctx context.Context) (string, error) {
-	b.toolkit.SetProxyURL(b.currentSettings().ProxyURL)
+	b.syncDownloadClients(b.currentSettings())
 	ver, err := b.toolkit.UpdateYTDLP(ctx)
 	if err != nil {
 		return "", err
@@ -775,19 +795,54 @@ func (b *RealBackend) TestSearchConnection(ctx context.Context, s contracts.Sett
 	return detail, nil
 }
 
+func (b *RealBackend) PrewarmASR(ctx context.Context) error {
+	if b == nil {
+		return nil
+	}
+	baseCtx := b.prewarmCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	runCtx, cancel := context.WithCancel(baseCtx)
+	defer cancel()
+	if ctx != nil {
+		stop := context.AfterFunc(ctx, cancel)
+		defer stop()
+	}
+
+	cfg := b.currentSettings()
+	_ = b.diag.Info("asr", "prewarm_started", "", map[string]any{
+		"engine": cfg.ASREngine,
+		"model":  cfg.ASRModel,
+		"mirror": cfg.ModelMirror,
+	})
+	_, info, modelID, err := b.ensureNativeEngineAndModel(runCtx, cfg, cfg.ASREngine, true)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			_ = b.diag.Warn("asr", "prewarm_failed", "", map[string]any{"error": err.Error()})
+		}
+		return err
+	}
+	_ = b.diag.Info("asr", "prewarm_done", "", map[string]any{
+		"engine": info.ID,
+		"model":  modelID,
+	})
+	return nil
+}
+
 func (b *RealBackend) DownloadASRModel(ctx context.Context, modelID, mirror string) (string, error) {
 	cfg := b.currentSettings()
-	b.toolkit.SetProxyURL(cfg.ProxyURL)
-	b.models.SetProxyURL(cfg.ProxyURL)
+	cfg.ModelMirror = firstNonEmptyStr(mirror, cfg.ModelMirror)
+	b.syncDownloadClients(cfg)
 
 	if _, err := b.toolkit.Ensure(ctx, media.ToolCrispASR, nil); err != nil {
 		_ = b.diag.Warn("asr", "ensure_crispasr_on_model_download_failed", "", map[string]any{"error": err.Error()})
 	}
-	path, err := b.models.Ensure(ctx, modelID, mirror, nil)
+	path, err := b.models.Ensure(ctx, modelID, cfg.ModelMirror, nil)
 	if err != nil {
 		return "", err
 	}
-	if _, vadErr := b.models.EnsureVAD(ctx, mirror, nil); vadErr != nil {
+	if _, vadErr := b.models.EnsureVAD(ctx, cfg.ModelMirror, nil); vadErr != nil {
 		_ = b.diag.Warn("asr", "ensure_vad_on_model_download_failed", "", map[string]any{"error": vadErr.Error()})
 	}
 	return path, nil
@@ -915,50 +970,13 @@ func (t *realMediaToolset) TranscribeLocal(ctx context.Context, inputPath, langH
 	}
 
 	cfg := t.backend.currentSettings()
-	t.backend.toolkit.SetProxyURL(cfg.ProxyURL)
-	t.backend.models.SetProxyURL(cfg.ProxyURL)
 	if engineID == "" {
 		engineID = cfg.ASREngine
 	}
 
-	if shouldAutoEnsureCrispASR(cfg, engineID, t.backend.dirs.ToolsDir, t.backend.dirs.ModelsDir) {
-		if _, err := t.backend.toolkit.Ensure(ctx, media.ToolCrispASR, nil); err != nil {
-			_ = t.backend.diag.Warn("asr", "auto_install_crispasr_failed", "", map[string]any{"error": err.Error()})
-		}
-	}
-
-	reg := asr.NewRegistryFromSettings(cfg, t.backend.dirs.ToolsDir, t.backend.dirs.ModelsDir)
-	tr, info, err := reg.Resolve(ctx, engineID)
+	tr, info, modelID, err := t.backend.ensureNativeEngineAndModel(ctx, cfg, engineID, false)
 	if err != nil {
 		return nil, err
-	}
-
-	modelID := strings.TrimSpace(cfg.ASRModel)
-	if modelID == "" {
-		modelID = asr.DefaultPrimaryModel
-	}
-	if isNativeModelManagedEngine(info.ID) {
-		spec, known := t.backend.models.LookupSpec(modelID)
-		if !known {
-			if info.DefaultModel != "" {
-				modelID = info.DefaultModel
-			} else {
-				modelID = asr.DefaultPrimaryModel
-			}
-			spec, _ = t.backend.models.LookupSpec(modelID)
-		}
-		if _, err := t.backend.models.Ensure(ctx, modelID, cfg.ModelMirror, nil); err != nil {
-			if ctx.Err() == nil && spec.ModelScopeURL == "" && modelID != asr.ModelLargeV3TurboQ5 {
-				if _, fbErr := t.backend.models.Ensure(ctx, asr.ModelLargeV3TurboQ5, cfg.ModelMirror, nil); fbErr == nil {
-					modelID = asr.ModelLargeV3TurboQ5
-				} else {
-					return nil, err
-				}
-			} else {
-				return nil, err
-			}
-		}
-		_, _ = t.backend.models.EnsureVAD(ctx, cfg.ModelMirror, nil)
 	}
 
 	res, err := tr.Transcribe(ctx, wavPath, asr.TranscribeOptions{
@@ -1061,23 +1079,92 @@ func isNativeModelManagedEngine(engineID string) bool {
 	}
 }
 
-func shouldAutoEnsureCrispASR(cfg contracts.Settings, engineID, toolsDir, modelsDir string) bool {
+func (b *RealBackend) ensureNativeEngineAndModel(
+	ctx context.Context,
+	cfg contracts.Settings,
+	engineID string,
+	strictToolErr bool,
+) (asr.Transcriber, contracts.ASREngineInfo, string, error) {
+	b.syncDownloadClients(cfg)
 	req := strings.TrimSpace(engineID)
-	if isNativeModelManagedEngine(req) {
-		return true
+	if req == "" {
+		req = strings.TrimSpace(cfg.ASREngine)
 	}
-	if req != "" && !strings.EqualFold(req, "auto") {
-		return false
+	if req == "" {
+		req = "auto"
 	}
-	reg := asr.NewRegistryFromSettings(cfg, toolsDir, modelsDir)
-	tr, info, err := reg.Resolve(context.Background(), "auto")
-	if err != nil || info.ID == asr.EngineCloudOpenAI {
-		return true
+
+	reg := asr.NewRegistryFromSettings(cfg, b.dirs.ToolsDir, b.dirs.ModelsDir)
+	tr, info, resolveErr := reg.Resolve(ctx, req)
+	needCrispASR, needModel := planASREnsure(req, tr, info, resolveErr)
+
+	if needCrispASR {
+		if _, err := b.toolkit.Ensure(ctx, media.ToolCrispASR, nil); err != nil {
+			_ = b.diag.Warn("asr", "auto_install_crispasr_failed", "", map[string]any{"error": err.Error()})
+			if strictToolErr {
+				return nil, info, "", err
+			}
+		}
+		reg = asr.NewRegistryFromSettings(cfg, b.dirs.ToolsDir, b.dirs.ModelsDir)
+		tr, info, resolveErr = reg.Resolve(ctx, req)
 	}
-	if info.ID == asr.EngineMacOSMLX {
-		if mlx, ok := tr.(*asr.MacOSMLXBackend); ok && !mlx.HasDirectRunner() {
-			return true
+
+	if resolveErr != nil {
+		return nil, info, "", resolveErr
+	}
+
+	modelID := strings.TrimSpace(cfg.ASRModel)
+	if modelID == "" {
+		modelID = asr.DefaultPrimaryModel
+	}
+	if needModel && isNativeModelManagedEngine(info.ID) {
+		if _, known := b.models.LookupSpec(modelID); !known {
+			if info.DefaultModel != "" {
+				modelID = info.DefaultModel
+			} else {
+				modelID = asr.DefaultPrimaryModel
+			}
+		}
+		if _, err := b.models.Ensure(ctx, modelID, cfg.ModelMirror, nil); err != nil {
+			if ctx.Err() == nil && modelID != asr.ModelLargeV3TurboQ5 {
+				if _, fbErr := b.models.Ensure(ctx, asr.ModelLargeV3TurboQ5, cfg.ModelMirror, nil); fbErr == nil {
+					modelID = asr.ModelLargeV3TurboQ5
+				} else {
+					return nil, info, "", err
+				}
+			} else {
+				return nil, info, "", err
+			}
+		}
+		if _, vadErr := b.models.EnsureVAD(ctx, cfg.ModelMirror, nil); vadErr != nil {
+			_ = b.diag.Warn("asr", "auto_install_vad_failed", "", map[string]any{"error": vadErr.Error()})
 		}
 	}
-	return false
+	return tr, info, modelID, nil
+}
+
+func planASREnsure(req string, tr asr.Transcriber, info contracts.ASREngineInfo, resolveErr error) (needCrispASR, needModel bool) {
+	req = strings.TrimSpace(req)
+	if req == "" || strings.EqualFold(req, "auto") {
+		if resolveErr == nil && info.Installed && info.ID != asr.EngineCloudOpenAI {
+			if info.ID == asr.EngineMacOSMLX {
+				if mlx, ok := tr.(*asr.MacOSMLXBackend); ok && mlx.HasDirectRunner() {
+					return false, false
+				}
+				return true, true
+			}
+			return false, isNativeModelManagedEngine(info.ID)
+		}
+		return true, true
+	}
+	if isNativeModelManagedEngine(req) {
+		if resolveErr == nil && info.Installed {
+			return false, true
+		}
+		if req == asr.EngineWindowsWhisperCUDA {
+			return false, false
+		}
+		return true, true
+	}
+	return false, false
 }

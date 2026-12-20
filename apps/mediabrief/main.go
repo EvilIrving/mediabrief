@@ -24,7 +24,10 @@ func main() {
 		log.Fatal(err)
 	}
 
-	app := NewAppState(createBackend())
+	backend := createBackend()
+	defer backend.Close()
+	app := NewAppState(backend)
+	app.autoPrewarmASR = true
 	options := []nsgo.Option{
 		nsgo.DataDir(dirs.DataDir),
 		nsgo.WindowSize(windowWidth, windowHeight),

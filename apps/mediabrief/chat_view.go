@@ -1312,7 +1312,6 @@ func (a *AppState) ytdlpRetryButton(colors ThemeTokens, testID string) core.Node
 			AlignItems:     core.AlignCenter,
 			JustifyContent: core.JustifyCenter,
 			AlignSelf:      core.AlignStart,
-			Gap:            6,
 			Height:         core.Pt(28),
 			Padding:        core.Symmetric(0, 11),
 			CornerRadius:   radiusControl,
@@ -1326,7 +1325,6 @@ func (a *AppState) ytdlpRetryButton(colors ThemeTokens, testID string) core.Node
 			}
 		},
 		Children: []core.Node{
-			ui.Icon(lucide.RefreshCw, 12, colors.AccentText),
 			bodyText(label, 12, ui.Medium, colors.Text),
 		},
 	}

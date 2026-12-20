@@ -364,65 +364,6 @@ func (a *AppState) sidebarFooter(cx *core.Scope) []core.Node {
 		}
 	}
 
-	agentRow := base.Button{
-		TestID: "sidebar-agent-status",
-		LabelFunc: func() string {
-			a.track()
-			badge, _ := a.activeAgentStatus()
-			return badge
-		},
-		OnPress: func(core.PressEvent) { a.openSettingsAt("model") },
-		Style: core.Style{
-			Direction:    core.Row,
-			AlignItems:   core.AlignCenter,
-			Gap:          6,
-			Height:       core.Pt(24),
-			Padding:      core.Symmetric(0, 6),
-			CornerRadius: radiusControl,
-		},
-		StyleFunc: func() core.Style {
-			return core.Style{
-				Background: core.RGBA(0, 0),
-				Hover:      &core.Style{Background: ui.Alpha(colors.Text(), 0.08)},
-			}
-		},
-		Children: []core.Node{
-			core.View{
-				TestID: "sidebar-agent-dot",
-				Style: core.Style{
-					Width:        core.Pt(7),
-					Height:       core.Pt(7),
-					CornerRadius: radiusPill,
-					FlexShrink:   core.NoShrink,
-				},
-				StyleFunc: func() core.Style {
-					a.track()
-					if _, ready := a.activeAgentStatus(); ready {
-						return core.Style{Background: colors.Success()}
-					}
-					return core.Style{Background: colors.Accent()}
-				},
-			},
-			core.Text{
-				ContentFunc: func() string {
-					a.track()
-					badge, _ := a.activeAgentStatus()
-					return badge
-				},
-				MaxLines: 1,
-				Style: core.Style{
-					FontSize:   11,
-					FontWeight: ui.Medium,
-					FlexShrink: core.Shrink(1),
-					MinWidth:   core.Pt(0),
-				},
-				StyleFunc: func() core.Style {
-					return core.Style{Color: colors.TextMuted()}
-				},
-			},
-		},
-	}
-
 	bottomRow := core.View{
 		Style: core.Style{
 			Direction:  core.Row,
@@ -433,13 +374,16 @@ func (a *AppState) sidebarFooter(cx *core.Scope) []core.Node {
 		},
 		Children: []core.Node{
 			base.Button{
-				TestID: "sidebar-asr-status",
+				TestID: "sidebar-runtime-status",
 				LabelFunc: func() string {
 					a.track()
-					badge, _ := a.activeASRStatus()
-					return badge
+					_, detail, _, _ := a.combinedRuntimeStatus()
+					return detail
 				},
-				OnPress: func(core.PressEvent) { a.openSettingsAt("asr") },
+				OnPress: func(core.PressEvent) {
+					_, _, _, target := a.combinedRuntimeStatus()
+					a.openSettingsAt(target)
+				},
 				Style: core.Style{
 					Direction:    core.Row,
 					AlignItems:   core.AlignCenter,
@@ -459,7 +403,7 @@ func (a *AppState) sidebarFooter(cx *core.Scope) []core.Node {
 				},
 				Children: []core.Node{
 					core.View{
-						TestID: "sidebar-asr-dot",
+						TestID: "sidebar-runtime-dot",
 						Style: core.Style{
 							Width:        core.Pt(7),
 							Height:       core.Pt(7),
@@ -468,7 +412,7 @@ func (a *AppState) sidebarFooter(cx *core.Scope) []core.Node {
 						},
 						StyleFunc: func() core.Style {
 							a.track()
-							if _, ready := a.activeASRStatus(); ready {
+							if _, _, ready, _ := a.combinedRuntimeStatus(); ready {
 								return core.Style{Background: colors.Success()}
 							}
 							return core.Style{Background: colors.Accent()}
@@ -477,8 +421,8 @@ func (a *AppState) sidebarFooter(cx *core.Scope) []core.Node {
 					core.Text{
 						ContentFunc: func() string {
 							a.track()
-							badge, _ := a.activeASRStatus()
-							return badge
+							label, _, _, _ := a.combinedRuntimeStatus()
+							return label
 						},
 						MaxLines: 1,
 						Style: core.Style{
@@ -526,17 +470,7 @@ func (a *AppState) sidebarFooter(cx *core.Scope) []core.Node {
 		},
 	}
 
-	return []core.Node{
-		core.View{
-			Style: core.Style{
-				Gap:        2,
-				FlexGrow:   1,
-				FlexShrink: core.Shrink(1),
-				MinWidth:   core.Pt(0),
-			},
-			Children: []core.Node{agentRow, bottomRow},
-		},
-	}
+	return []core.Node{bottomRow}
 }
 
 func (a *AppState) deleteSessionDialog(cx *core.Scope) core.Node {

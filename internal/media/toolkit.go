@@ -11,13 +11,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -47,6 +47,7 @@ type DownloadProgress struct {
 
 type DownloadSpec struct {
 	URL         string
+	MirrorURLs  []string
 	SHA256      string
 	ArchiveType string
 	BinaryName  string
@@ -57,10 +58,14 @@ type Toolkit struct {
 	GOOS                string
 	GOARCH              string
 	ProxyURL            string
+	PreferredMirror     string
 	HTTPClient          *http.Client
 	Specs               map[string]DownloadSpec
 	DisableSystemLookup bool
 	LookPathFn          func(string) (string, error)
+
+	mu         sync.Mutex
+	ensureLock KeyedLock
 }
 
 func DefaultToolsDir() string {
@@ -76,12 +81,10 @@ func NewToolkit(toolsDir string) *Toolkit {
 		toolsDir = DefaultToolsDir()
 	}
 	return &Toolkit{
-		ToolsDir: toolsDir,
-		GOOS:     runtime.GOOS,
-		GOARCH:   runtime.GOARCH,
-		HTTPClient: &http.Client{
-			Timeout: 15 * time.Minute,
-		},
+		ToolsDir:   toolsDir,
+		GOOS:       runtime.GOOS,
+		GOARCH:     runtime.GOARCH,
+		HTTPClient: NewDownloadHTTPClient("", 15*time.Minute),
 	}
 }
 
@@ -106,29 +109,87 @@ func (t *Toolkit) toolsDir() string {
 	return DefaultToolsDir()
 }
 
-func (t *Toolkit) httpClient() *http.Client {
-	if t != nil && t.HTTPClient != nil {
-		if strings.TrimSpace(t.ProxyURL) == "" {
-			return t.HTTPClient
-		}
+func (t *Toolkit) proxyAndMirror() (proxyURL, mirror string) {
+	if t == nil {
+		return "", ""
 	}
-	if t != nil && strings.TrimSpace(t.ProxyURL) != "" {
-		if u, err := url.Parse(strings.TrimSpace(t.ProxyURL)); err == nil {
-			tr := http.DefaultTransport.(*http.Transport).Clone()
-			tr.Proxy = http.ProxyURL(u)
-			return &http.Client{Transport: tr, Timeout: 15 * time.Minute}
-		}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return strings.TrimSpace(t.ProxyURL), strings.TrimSpace(t.PreferredMirror)
+}
+
+func (t *Toolkit) httpClient() *http.Client {
+	proxyURL, _ := t.proxyAndMirror()
+	if t != nil && t.HTTPClient != nil && proxyURL == "" {
+		return t.HTTPClient
+	}
+	if proxyURL != "" {
+		return NewDownloadHTTPClient(proxyURL, 15*time.Minute)
 	}
 	if t != nil && t.HTTPClient != nil {
 		return t.HTTPClient
 	}
-	return &http.Client{Timeout: 15 * time.Minute}
+	return NewDownloadHTTPClient("", 15*time.Minute)
 }
 
 func (t *Toolkit) SetProxyURL(proxyURL string) {
-	if t != nil {
-		t.ProxyURL = strings.TrimSpace(proxyURL)
+	if t == nil {
+		return
 	}
+	t.mu.Lock()
+	t.ProxyURL = strings.TrimSpace(proxyURL)
+	t.mu.Unlock()
+}
+
+func (t *Toolkit) SetPreferredMirror(mirror string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.PreferredMirror = strings.TrimSpace(mirror)
+	t.mu.Unlock()
+}
+
+func githubReleaseMirrorURLs(rawURL string) []string {
+	if !strings.HasPrefix(rawURL, "https://github.com/") {
+		return nil
+	}
+	return []string{
+		"https://gh-proxy.com/" + rawURL,
+		"https://gh-proxy.org/" + rawURL,
+	}
+}
+
+func (t *Toolkit) downloadURLsForSpec(spec DownloadSpec) []string {
+	proxyURL, mirror := t.proxyAndMirror()
+	useMirrors := strings.TrimSpace(spec.SHA256) != "" && len(spec.MirrorURLs) > 0
+	preferMirror := useMirrors && proxyURL == "" && !strings.EqualFold(mirror, "huggingface")
+
+	var ordered []string
+	seen := make(map[string]bool, 1+len(spec.MirrorURLs))
+	add := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || seen[raw] {
+			return
+		}
+		seen[raw] = true
+		ordered = append(ordered, raw)
+	}
+
+	if preferMirror {
+		for _, m := range spec.MirrorURLs {
+			add(m)
+		}
+		add(spec.URL)
+		return ordered
+	}
+	add(spec.URL)
+	if useMirrors {
+		for _, m := range spec.MirrorURLs {
+			add(m)
+		}
+	}
+	return ordered
 }
 
 func (t *Toolkit) lookPath(name string) (string, error) {
@@ -303,29 +364,37 @@ func (t *Toolkit) DownloadSpecFor(toolID string) (DownloadSpec, error) {
 	case ToolCrispASR:
 		switch {
 		case osName == "darwin" && arch == "arm64":
+			rawURL := "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.61/crispasr-macos-arm64.tar.gz"
 			return DownloadSpec{
-				URL:         "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.61/crispasr-macos-arm64.tar.gz",
+				URL:         rawURL,
+				MirrorURLs:  githubReleaseMirrorURLs(rawURL),
 				SHA256:      "d01952d298a0e9f865b0bb73fb83996acc9e54119445e6582405fdc6068f3e5e",
 				ArchiveType: "tar.gz",
 				BinaryName:  "crispasr",
 			}, nil
 		case osName == "darwin" && arch == "amd64":
+			rawURL := "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.61/crispasr-macos-x86_64.tar.gz"
 			return DownloadSpec{
-				URL:         "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.61/crispasr-macos-x86_64.tar.gz",
+				URL:         rawURL,
+				MirrorURLs:  githubReleaseMirrorURLs(rawURL),
 				SHA256:      "d6b3e562658f5e87e3ca7925cce2685f22867e7545665e671523013403de6409",
 				ArchiveType: "tar.gz",
 				BinaryName:  "crispasr",
 			}, nil
 		case osName == "windows" && arch == "amd64":
+			rawURL := "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.61/crispasr-windows-x86_64-vulkan.zip"
 			return DownloadSpec{
-				URL:         "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.61/crispasr-windows-x86_64-vulkan.zip",
+				URL:         rawURL,
+				MirrorURLs:  githubReleaseMirrorURLs(rawURL),
 				SHA256:      "528de6bcf1c98691a7c6900ab2599c194725b62613b77429ea534b43b70a8071",
 				ArchiveType: "zip",
 				BinaryName:  "crispasr.exe",
 			}, nil
 		case osName == "windows" && arch == "arm64":
+			rawURL := "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.61/crispasr-windows-x86_64-cpu.zip"
 			return DownloadSpec{
-				URL:         "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.61/crispasr-windows-x86_64-cpu.zip",
+				URL:         rawURL,
+				MirrorURLs:  githubReleaseMirrorURLs(rawURL),
 				SHA256:      "35dcb2920a5b0f8f2f9c4f70245baa3ba02b3ad67658e6415273898bb9ae7dee",
 				ArchiveType: "zip",
 				BinaryName:  "crispasr.exe",
@@ -333,8 +402,10 @@ func (t *Toolkit) DownloadSpecFor(toolID string) (DownloadSpec, error) {
 		}
 	case ToolCrispASRCPU:
 		if osName == "windows" && (arch == "amd64" || arch == "arm64") {
+			rawURL := "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.61/crispasr-windows-x86_64-cpu.zip"
 			return DownloadSpec{
-				URL:         "https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.61/crispasr-windows-x86_64-cpu.zip",
+				URL:         rawURL,
+				MirrorURLs:  githubReleaseMirrorURLs(rawURL),
 				SHA256:      "35dcb2920a5b0f8f2f9c4f70245baa3ba02b3ad67658e6415273898bb9ae7dee",
 				ArchiveType: "zip",
 				BinaryName:  "crispasr.exe",
@@ -346,17 +417,36 @@ func (t *Toolkit) DownloadSpecFor(toolID string) (DownloadSpec, error) {
 }
 
 func (t *Toolkit) Ensure(ctx context.Context, toolID string, onProgress func(DownloadProgress)) (ToolStatus, error) {
-	st := t.Lookup(toolID)
-	if st.Installed {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if st := t.Lookup(toolID); st.Installed {
 		return st, nil
 	}
-	return t.Install(ctx, toolID, onProgress)
+	release, err := t.ensureLock.Acquire(ctx, toolID)
+	if err != nil {
+		return ToolStatus{ID: toolID, Source: "missing"}, err
+	}
+	defer release()
+	if st := t.Lookup(toolID); st.Installed {
+		return st, nil
+	}
+	return t.installLocked(ctx, toolID, onProgress)
 }
 
 func (t *Toolkit) Install(ctx context.Context, toolID string, onProgress func(DownloadProgress)) (ToolStatus, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	release, err := t.ensureLock.Acquire(ctx, toolID)
+	if err != nil {
+		return ToolStatus{ID: toolID, Source: "missing"}, err
+	}
+	defer release()
+	return t.installLocked(ctx, toolID, onProgress)
+}
+
+func (t *Toolkit) installLocked(ctx context.Context, toolID string, onProgress func(DownloadProgress)) (ToolStatus, error) {
 	spec, err := t.DownloadSpecFor(toolID)
 	if err != nil {
 		return ToolStatus{ID: toolID, Source: "missing"}, err
@@ -367,26 +457,61 @@ func (t *Toolkit) Install(ctx context.Context, toolID string, onProgress func(Do
 		return ToolStatus{ID: toolID, Source: "missing"}, fmt.Errorf("create tool dir: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, spec.URL, nil)
+	urls := t.downloadURLsForSpec(spec)
+	if len(urls) == 0 {
+		return ToolStatus{ID: toolID, Source: "missing"}, fmt.Errorf("no download URLs configured for %s", toolID)
+	}
+
+	destName := spec.BinaryName
+	if destName == "" {
+		destName = t.binaryFilename(toolID)
+	}
+	destPath := filepath.Join(toolDir, destName)
+
+	var errs []string
+	for _, rawURL := range urls {
+		if ctx.Err() != nil {
+			return ToolStatus{ID: toolID, Source: "missing"}, ctx.Err()
+		}
+		tmpDownload, err := t.downloadAndVerify(ctx, toolID, spec, rawURL, toolDir, onProgress)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", rawURL, err))
+			continue
+		}
+		st, err := installVerifiedArchive(toolID, spec, tmpDownload, destName, destPath, onProgress)
+		if err != nil {
+			_ = os.Remove(tmpDownload)
+			return ToolStatus{ID: toolID, Source: "missing"}, err
+		}
+		return st, nil
+	}
+	if len(errs) == 1 {
+		return ToolStatus{ID: toolID, Source: "missing"}, fmt.Errorf("download %s: %s", toolID, errs[0])
+	}
+	return ToolStatus{ID: toolID, Source: "missing"}, fmt.Errorf("download %s failed from all mirrors (%s)", toolID, strings.Join(errs, "; "))
+}
+
+func (t *Toolkit) downloadAndVerify(ctx context.Context, toolID string, spec DownloadSpec, rawURL, toolDir string, onProgress func(DownloadProgress)) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return ToolStatus{ID: toolID, Source: "missing"}, fmt.Errorf("build request for %s: %w", toolID, err)
+		return "", fmt.Errorf("build request for %s: %w", toolID, err)
 	}
 	req.Header.Set("User-Agent", "MediaBrief/1.0")
 
 	resp, err := t.httpClient().Do(req)
 	if err != nil {
-		return ToolStatus{ID: toolID, Source: "missing"}, fmt.Errorf("download %s: %w", toolID, err)
+		return "", err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return ToolStatus{ID: toolID, Source: "missing"}, fmt.Errorf("download %s: HTTP %d", toolID, resp.StatusCode)
+		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
 	tmpDownload := filepath.Join(toolDir, fmt.Sprintf(".download-%s.part", randomHex(6)))
 	f, err := os.OpenFile(tmpDownload, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
 	if err != nil {
-		return ToolStatus{ID: toolID, Source: "missing"}, fmt.Errorf("create temp download file: %w", err)
+		return "", fmt.Errorf("create temp download file: %w", err)
 	}
 	cleanupDownload := true
 	defer func() {
@@ -431,7 +556,7 @@ func (t *Toolkit) Install(ctx context.Context, toolID string, onProgress func(Do
 		if n > 0 {
 			if _, werr := f.Write(buf[:n]); werr != nil {
 				_ = f.Close()
-				return ToolStatus{ID: toolID, Source: "missing"}, fmt.Errorf("write %s download: %w", toolID, werr)
+				return "", fmt.Errorf("write %s download: %w", toolID, werr)
 			}
 			_, _ = hasher.Write(buf[:n])
 			downloaded += int64(n)
@@ -442,31 +567,42 @@ func (t *Toolkit) Install(ctx context.Context, toolID string, onProgress func(Do
 		}
 		if readErr != nil {
 			_ = f.Close()
-			return ToolStatus{ID: toolID, Source: "missing"}, fmt.Errorf("read %s download: %w", toolID, readErr)
+			return "", fmt.Errorf("read %s download: %w", toolID, readErr)
 		}
 	}
 
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
-		return ToolStatus{ID: toolID, Source: "missing"}, fmt.Errorf("sync %s download: %w", toolID, err)
+		return "", fmt.Errorf("sync %s download: %w", toolID, err)
 	}
 	if err := f.Close(); err != nil {
-		return ToolStatus{ID: toolID, Source: "missing"}, fmt.Errorf("close %s download: %w", toolID, err)
+		return "", fmt.Errorf("close %s download: %w", toolID, err)
 	}
 
 	emit("verifying", true)
 	gotSHA := hex.EncodeToString(hasher.Sum(nil))
 	if expected := strings.ToLower(strings.TrimSpace(spec.SHA256)); expected != "" {
 		if gotSHA != expected {
-			return ToolStatus{ID: toolID, Source: "missing"}, fmt.Errorf("sha256 mismatch for %s: got %s, want %s", toolID, gotSHA, expected)
+			return "", fmt.Errorf("sha256 mismatch for %s: got %s, want %s", toolID, gotSHA, expected)
 		}
 	}
 
-	destName := spec.BinaryName
-	if destName == "" {
-		destName = t.binaryFilename(toolID)
+	cleanupDownload = false
+	return tmpDownload, nil
+}
+
+func installVerifiedArchive(toolID string, spec DownloadSpec, tmpDownload, destName, destPath string, onProgress func(DownloadProgress)) (ToolStatus, error) {
+	emit := func(stage string) {
+		if onProgress != nil {
+			onProgress(DownloadProgress{ToolID: toolID, Stage: stage})
+		}
 	}
-	destPath := filepath.Join(toolDir, destName)
+	cleanupDownload := true
+	defer func() {
+		if cleanupDownload {
+			_ = os.Remove(tmpDownload)
+		}
+	}()
 
 	switch strings.ToLower(spec.ArchiveType) {
 	case "":
@@ -478,12 +614,12 @@ func (t *Toolkit) Install(ctx context.Context, toolID string, onProgress func(Do
 		}
 		cleanupDownload = false
 	case "zip":
-		emit("extracting", true)
+		emit("extracting")
 		if err := extractBinaryFromZip(tmpDownload, destName, destPath); err != nil {
 			return ToolStatus{ID: toolID, Source: "missing"}, fmt.Errorf("extract %s zip: %w", toolID, err)
 		}
 	case "tar.gz", "tgz":
-		emit("extracting", true)
+		emit("extracting")
 		if err := extractBinaryFromTarGz(tmpDownload, destName, destPath); err != nil {
 			return ToolStatus{ID: toolID, Source: "missing"}, fmt.Errorf("extract %s tar.gz: %w", toolID, err)
 		}
@@ -491,7 +627,7 @@ func (t *Toolkit) Install(ctx context.Context, toolID string, onProgress func(Do
 		return ToolStatus{ID: toolID, Source: "missing"}, fmt.Errorf("unsupported archive type %q for %s", spec.ArchiveType, toolID)
 	}
 
-	emit("done", true)
+	emit("done")
 	return ToolStatus{
 		ID:        toolID,
 		Path:      destPath,

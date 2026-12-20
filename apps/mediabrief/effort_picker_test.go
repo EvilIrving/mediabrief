@@ -83,7 +83,7 @@ func TestReasoningEffortPickerAppIntegrationNoRemount(t *testing.T) {
 	backend.stepDelay = 0
 	state, app := startTestApp(t, backend)
 
-	app.WaitFor("text:Claude Code · 已就绪", 3*time.Second)
+	app.WaitFor("text:已就绪", 3*time.Second)
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		if state.agioModel != nil && !state.agioModel.State().Discovering && len(state.agioModel.State().Models()) > 0 {

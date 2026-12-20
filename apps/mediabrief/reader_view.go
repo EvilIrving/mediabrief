@@ -631,7 +631,6 @@ func (a *AppState) readerArtifactsTab(cx *core.Scope, colors ThemeTokens) core.N
 						Direction:      core.Row,
 						AlignItems:     core.AlignCenter,
 						JustifyContent: core.JustifyCenter,
-						Gap:            6,
 						Height:         core.Pt(32),
 						Padding:        core.Symmetric(0, 12),
 						CornerRadius:   radiusControl,
@@ -645,7 +644,6 @@ func (a *AppState) readerArtifactsTab(cx *core.Scope, colors ThemeTokens) core.N
 						}
 					},
 					Children: []core.Node{
-						ui.Icon(lucide.FolderOpen, 13.5, colors.Text),
 						bodyText(revealLabel, 12, ui.Medium, colors.Text),
 					},
 				},
@@ -657,7 +655,6 @@ func (a *AppState) readerArtifactsTab(cx *core.Scope, colors ThemeTokens) core.N
 						Direction:      core.Row,
 						AlignItems:     core.AlignCenter,
 						JustifyContent: core.JustifyCenter,
-						Gap:            6,
 						Height:         core.Pt(32),
 						Padding:        core.Symmetric(0, 12),
 						CornerRadius:   radiusControl,
@@ -669,7 +666,6 @@ func (a *AppState) readerArtifactsTab(cx *core.Scope, colors ThemeTokens) core.N
 						}
 					},
 					Children: []core.Node{
-						ui.Icon(lucide.Download, 13.5, colors.OnAccent),
 						bodyText(a.tr("导出 Markdown", "Export Markdown"), 12, ui.Semibold, colors.OnAccent),
 					},
 				},

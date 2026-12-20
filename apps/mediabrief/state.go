@@ -80,6 +80,7 @@ type AppState struct {
 	sidebarWidth        *core.Signal[core.Points]
 	sidebarSearchRef    *core.Ref
 	transcriptSearchRef *core.Ref
+	emptyInputRef       *core.Ref
 	dropActive          *core.Signal[bool]
 	settingsCategory    *core.Signal[string]
 	settingsQuery       *core.Signal[string]
@@ -103,6 +104,9 @@ type AppState struct {
 	pickFiles func(core.PickFilesOptions, func([]core.File, error))
 	saveFile  func(core.SaveOptions, func(bool, string, error))
 	setClip   func(string)
+
+	autoPrewarmASR bool
+	prewarmStarted bool
 
 	idSeq int
 }
@@ -251,6 +255,7 @@ func (a *AppState) attach(cx *core.Scope) {
 		a.sidebarWidth = core.NewSignal(cx, defaultSidebarWidth)
 		a.sidebarSearchRef = &core.Ref{}
 		a.transcriptSearchRef = &core.Ref{}
+		a.emptyInputRef = &core.Ref{}
 		a.dropActive = core.NewSignal(cx, false)
 		a.settingsCategory = core.NewSignal(cx, "model")
 		a.settingsQuery = core.NewSignal(cx, "")
@@ -281,7 +286,21 @@ func (a *AppState) attach(cx *core.Scope) {
 				a.syncSessionsFromAgio(st)
 			})
 		})
+		a.startBackgroundASRPrewarm()
 	}
+}
+
+func (a *AppState) startBackgroundASRPrewarm() {
+	if !a.autoPrewarmASR || a.prewarmStarted {
+		return
+	}
+	a.prewarmStarted = true
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		defer cancel()
+		_ = a.backend.PrewarmASR(ctx)
+		a.refreshPlatformInfo()
+	}()
 }
 
 func (a *AppState) syncSessionsFromAgio(st agio.State) {
@@ -385,6 +404,9 @@ func (a *AppState) invalidate() {
 
 func (a *AppState) bump() {
 	a.invalidate()
+	if a.emptyInputRef != nil {
+		a.emptyInputRef.Focus()
+	}
 }
 
 func (a *AppState) poster() func(func()) {
@@ -576,6 +598,41 @@ func (a *AppState) activeAgentStatus() (string, bool) {
 	return a.tr("本地直通 · 免模型", "Local Direct · No LLM"), false
 }
 
+func (a *AppState) combinedRuntimeStatus() (label string, detail string, ready bool, targetCategory string) {
+	agentLabel, agentReady := a.activeAgentStatus()
+	asrLabel, asrReady := a.activeASRStatus()
+	detail = agentLabel + " · " + asrLabel
+
+	if agentReady && asrReady {
+		return a.tr("已就绪", "Ready"), detail, true, "model"
+	}
+
+	discoveringAgent := a.agioModel == nil || a.agioModel.State().Discovering
+	chosenASR := a.activeASREngine()
+
+	if !agentReady && asrReady {
+		if discoveringAgent {
+			return a.tr("检测中…", "Checking…"), detail, false, "model"
+		}
+		return a.tr("模型待配置", "Model Setup"), detail, false, "model"
+	}
+
+	if agentReady && !asrReady {
+		if chosenASR == nil {
+			return a.tr("检测中…", "Checking…"), detail, false, "asr"
+		}
+		if chosenASR.Available && !chosenASR.Installed {
+			return a.tr("转录待安装", "ASR Install"), detail, false, "asr"
+		}
+		return a.tr("转录待配置", "ASR Setup"), detail, false, "asr"
+	}
+
+	if discoveringAgent || chosenASR == nil {
+		return a.tr("检测中…", "Checking…"), detail, false, "model"
+	}
+	return a.tr("环境待配置", "Setup Needed"), detail, false, "model"
+}
+
 func (a *AppState) selectPreferredModel(modelKey string) {
 	a.settings.AgioLastModel = modelKey
 	a.draftSettings.AgioLastModel = modelKey
@@ -592,6 +649,9 @@ func (a *AppState) selectPreferredModel(modelKey string) {
 		}
 	}
 	a.invalidate()
+	if a.emptyInputRef != nil {
+		a.emptyInputRef.Focus()
+	}
 }
 
 func (a *AppState) currentEffortFor(m agent.Model) string {
@@ -659,6 +719,9 @@ func (a *AppState) toggleAgioTool(tool agent.Tool, enabled bool) {
 		}, nil)
 	}
 	a.invalidate()
+	if a.emptyInputRef != nil {
+		a.emptyInputRef.Focus()
+	}
 }
 
 func (a *AppState) toggleAgioModels(keys []string, enabled bool) {
@@ -703,6 +766,9 @@ func (a *AppState) startNewSession() {
 		a.transcriptQuery.Set("")
 	}
 	a.invalidate()
+	if a.emptyInputRef != nil {
+		a.emptyInputRef.Focus()
+	}
 }
 
 func (a *AppState) selectSession(id string) {
@@ -718,6 +784,9 @@ func (a *AppState) selectSession(id string) {
 		a.transcriptQuery.Set("")
 	}
 	a.invalidate()
+	if a.emptyInputRef != nil {
+		a.emptyInputRef.Focus()
+	}
 }
 
 func (a *AppState) deleteSession(id string) {
@@ -2049,6 +2118,9 @@ func (a *AppState) cancelSessionRun(sessionID string) {
 		_ = a.backend.SaveSession(*sess)
 	}
 	a.invalidate()
+	if a.emptyInputRef != nil {
+		a.emptyInputRef.Focus()
+	}
 }
 
 func (a *AppState) cancelActiveRun() {
@@ -2112,6 +2184,9 @@ func (a *AppState) applyEvent(ev UIEvent) {
 
 	_ = a.backend.SaveSession(*sess)
 	a.invalidate()
+	if a.emptyInputRef != nil {
+		a.emptyInputRef.Focus()
+	}
 }
 
 func (a *AppState) isReaderVisible() bool {
